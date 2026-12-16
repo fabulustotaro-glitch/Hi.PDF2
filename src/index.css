@@ -1,0 +1,165 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: 'DM Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    color: #0f172a;
+    background-color: #f6f8fb;
+  }
+
+  .dark body {
+    color: #f1f5f9;
+    background-color: #0f172a;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.app-ambient-bg {
+  background-color: #f2f6fc;
+  background-image:
+    radial-gradient(ellipse 80% 55% at 15% 0%, rgba(59, 130, 246, 0.13), transparent 65%),
+    linear-gradient(180deg, #f7faff 0%, #eef4fc 52%, #e6eef9 100%);
+}
+
+.dark .app-ambient-bg {
+  background-color: #0f172a;
+  background-image:
+    radial-gradient(ellipse 80% 55% at 15% 0%, rgba(37, 99, 235, 0.13), transparent 65%),
+    linear-gradient(180deg, #0f172a 0%, #0d1426 54%, #0b1120 100%);
+}
+
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.touch-pan-surface {
+  touch-action: pan-x pan-y;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+}
+
+/* Subtle custom scrollbars for studio workspace */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(100, 116, 139, 0.28);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.45);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.28);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.45);
+}
+
+@keyframes serviceStageEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-service-stage-enter {
+  animation: serviceStageEnter 100ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes infographicCardEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes infographicSchemaEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 2px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes infographicArrowEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(-3px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.animate-infographic-card {
+  animation: infographicCardEnter 120ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-infographic-schema {
+  animation: infographicSchemaEnter 110ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-infographic-arrow {
+  animation: infographicArrowEnter 100ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes hipdfProgressSlide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(280%);
+  }
+}
+
+.animate-hipdf-progress {
+  animation: hipdfProgressSlide 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -1,0 +1,226 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Reusable Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // 3. Validation Blueprints (Anti-Update-Gap)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['userId', 'theme', 'showTextFrames', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'theme', 'showTextFrames', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.theme is string
+        && data.theme.size() >= 4
+        && data.theme.size() <= 10
+        && data.theme in ['light', 'dark']
+        && data.showTextFrames is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserRegistration(data) {
+      return data.keys().hasAll([
+          'userId',
+          'firstName',
+          'lastName',
+          'email',
+          'phoneNumber',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'firstName',
+          'lastName',
+          'email',
+          'phoneNumber',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.firstName is string
+        && data.firstName.size() >= 1
+        && data.firstName.size() <= 80
+        && data.lastName is string
+        && data.lastName.size() >= 1
+        && data.lastName.size() <= 80
+        && data.email is string
+        && data.email.size() >= 5
+        && data.email.size() <= 180
+        && data.email.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')
+        && data.phoneNumber is string
+        && data.phoneNumber.size() >= 7
+        && data.phoneNumber.size() <= 24
+        && data.phoneNumber.matches('^\\+[1-9][0-9]{6,19}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPdfActivity(data) {
+      return data.keys().hasAll([
+          'userId',
+          'serviceId',
+          'fileName',
+          'actionLabel',
+          'pageCount',
+          'outputSizeBytes',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'serviceId',
+          'fileName',
+          'actionLabel',
+          'pageCount',
+          'outputSizeBytes',
+          'createdAt'
+        ])
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.serviceId is string
+        && data.serviceId.size() >= 4
+        && data.serviceId.size() <= 16
+        && data.serviceId in ['edit', 'merge', 'compress', 'convert', 'security']
+        && data.fileName is string
+        && data.fileName.size() >= 1
+        && data.fileName.size() <= 180
+        && data.actionLabel is string
+        && data.actionLabel.size() >= 1
+        && data.actionLabel.size() <= 120
+        && data.pageCount is int
+        && data.pageCount >= 0
+        && data.pageCount <= 20000
+        && data.outputSizeBytes is int
+        && data.outputSizeBytes >= 0
+        && data.outputSizeBytes <= 2147483647
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if (
+        isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update Preferences
+          incoming().diff(existing()).affectedKeys().hasOnly(['theme', 'showTextFrames', 'updatedAt'])
+        )
+      );
+
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(userId)
+          && docId == 'registration'
+          && isOwner(userId)
+          && parentUserExists(userId)
+          && (resource == null || existing().userId == request.auth.uid);
+
+        allow list: if false;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && docId == 'registration'
+          && isOwner(userId)
+          && isValidUserRegistration(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if (
+          isVerified()
+          && isValidId(userId)
+          && docId == 'registration'
+          && isOwner(userId)
+          && isValidUserRegistration(incoming())
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId)
+          && (
+            // Action: Update Registration Details
+            incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'lastName', 'email', 'phoneNumber', 'updatedAt'])
+          )
+        );
+
+        allow delete: if false;
+      }
+
+      match /activities/{activityId} {
+        allow get: if isValidId(userId)
+          && isValidId(activityId)
+          && isOwner(userId)
+          && existing().userId == request.auth.uid
+          && parentUserExists(userId);
+
+        allow list: if isOwner(userId)
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(activityId)
+          && isOwner(userId)
+          && isValidPdfActivity(incoming())
+          && incoming().createdAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(activityId)
+          && isOwner(userId)
+          && existing().userId == request.auth.uid
+          && parentUserExists(userId);
+      }
+    }
+  }
+}

@@ -1,0 +1,161 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Preferenze sincronizzate dell'utente Hi.PDF salvate senza dati personali sensibili.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID Firebase dell'utente proprietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "theme": {
+          "type": "string",
+          "description": "Tema preferito dell'interfaccia",
+          "enum": ["light", "dark"],
+          "minLength": 4,
+          "maxLength": 10
+        },
+        "showTextFrames": {
+          "type": "boolean",
+          "description": "Mostra o nasconde le cornici dei blocchi testo nell'editor"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp server di creazione profilo"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp server ultimo aggiornamento preferenze"
+        }
+      },
+      "required": ["userId", "theme", "showTextFrames", "createdAt", "updatedAt"]
+    },
+    "UserRegistration": {
+      "title": "UserRegistration",
+      "description": "Dati di iscrizione privati dell'utente (nome, cognome, email e numero WhatsApp) isolati nella sottoraccolta private.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID Firebase dell'utente proprietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "firstName": {
+          "type": "string",
+          "description": "Nome dell'utente registrato",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "lastName": {
+          "type": "string",
+          "description": "Cognome dell'utente registrato",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Indirizzo email fornito dall'utente in fase di iscrizione",
+          "minLength": 5,
+          "maxLength": 180,
+          "pattern": "^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$"
+        },
+        "phoneNumber": {
+          "type": "string",
+          "description": "Numero di telefono cellulare in formato internazionale E.164 per invio PDF su WhatsApp",
+          "minLength": 7,
+          "maxLength": 24,
+          "pattern": "^\\+[1-9][0-9]{6,19}$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp server di registrazione iniziale"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp server ultimo aggiornamento dati iscrizione"
+        }
+      },
+      "required": ["userId", "firstName", "lastName", "email", "phoneNumber", "createdAt", "updatedAt"]
+    },
+    "PdfActivity": {
+      "title": "PdfActivity",
+      "description": "Metadati sintetici di un'operazione PDF eseguita lato client dall'utente autenticato.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "UID Firebase dell'utente proprietario",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "serviceId": {
+          "type": "string",
+          "description": "Servizio Hi.PDF utilizzato",
+          "enum": ["edit", "merge", "compress", "convert", "security"],
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "fileName": {
+          "type": "string",
+          "description": "Nome file di output troncato entro i limiti di sicurezza",
+          "minLength": 1,
+          "maxLength": 180
+        },
+        "actionLabel": {
+          "type": "string",
+          "description": "Descrizione sintetica dell'operazione completata",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "pageCount": {
+          "type": "integer",
+          "description": "Numero di pagine coinvolte nell'operazione"
+        },
+        "outputSizeBytes": {
+          "type": "integer",
+          "description": "Dimensione in byte del file risultante"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Timestamp server di registrazione attività"
+        }
+      },
+      "required": [
+        "userId",
+        "serviceId",
+        "fileName",
+        "actionLabel",
+        "pageCount",
+        "outputSizeBytes",
+        "createdAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Profilo preferenze dell'utente autenticato"
+    },
+    "/users/{userId}/private/registration": {
+      "schema": { "$ref": "#/entities/UserRegistration" },
+      "description": "Scheda iscrizione privata con nome, cognome ed email dell'utente"
+    },
+    "/users/{userId}/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/PdfActivity" },
+      "description": "Cronologia delle operazioni PDF recenti dell'utente"
+    }
+  }
+}

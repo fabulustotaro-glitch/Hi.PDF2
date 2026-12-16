@@ -1,0 +1,6 @@
+{
+  "name": "Folio PDF",
+  "description": "Editor PDF avanzato per il riconoscimento, la selezione, la modifica del testo e l'esportazione multi-formato con controllo della qualità.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
