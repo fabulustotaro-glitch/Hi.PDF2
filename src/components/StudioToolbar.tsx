@@ -844,6 +844,34 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = React.memo(({
           <span>{selectedBlocksCount > 0 ? `STILE (${selectedBlocksCount})` : 'STILE'}</span>
         </button>
       </div>
+
+      {/* Cronologia modifiche (Annulla / Ripeti) centrata su desktop e tablet */}
+      <div
+        role="group"
+        aria-label="Cronologia modifiche"
+        className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-slate-100/85 p-0.5 dark:bg-slate-900/75"
+      >
+        <button
+          type="button"
+          disabled={!canUndo}
+          onClick={onUndo}
+          aria-label="Annulla (Ctrl+Z)"
+          title="Annulla (Ctrl+Z)"
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[9px] border border-blue-700/80 bg-gradient-to-b from-blue-600 to-blue-700 text-white shadow-[0_1px_2px_rgba(29,78,216,0.28),inset_0_1px_0_rgba(255,255,255,0.18)] transition-all duration-150 hover:from-blue-500 hover:to-blue-700 active:scale-[0.95] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:pointer-events-none disabled:opacity-35 dark:border-white/70 dark:bg-none dark:bg-slate-100 dark:text-slate-900 dark:shadow-[0_1px_2px_rgba(0,0,0,0.35)] dark:hover:bg-white"
+        >
+          <Undo2 className="h-3.5 w-3.5 shrink-0" />
+        </button>
+        <button
+          type="button"
+          disabled={!canRedo}
+          onClick={onRedo}
+          aria-label="Ripeti (Ctrl+Y)"
+          title="Ripeti (Ctrl+Y)"
+          className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[9px] border border-blue-700/80 bg-gradient-to-b from-blue-600 to-blue-700 text-white shadow-[0_1px_2px_rgba(29,78,216,0.28),inset_0_1px_0_rgba(255,255,255,0.18)] transition-all duration-150 hover:from-blue-500 hover:to-blue-700 active:scale-[0.95] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:pointer-events-none disabled:opacity-35 dark:border-white/70 dark:bg-none dark:bg-slate-100 dark:text-slate-900 dark:shadow-[0_1px_2px_rgba(0,0,0,0.35)] dark:hover:bg-white"
+        >
+          <Redo2 className="h-3.5 w-3.5 shrink-0" />
+        </button>
+      </div>
     </div>
   );
 

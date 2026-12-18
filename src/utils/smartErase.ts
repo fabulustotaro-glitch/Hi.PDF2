@@ -332,7 +332,8 @@ export function computeSmartErasePatch(
   const coreY0 = Math.max(0, strictY0 - coreExpTop);
   const coreY1 = Math.min(dh - 1, Math.max(coreY0, strictY1 + coreExpBot));
 
-  // Protect pixels strictly belonging to any overlapping active neighbor outside this block's strict rect
+  // Protect pixels belonging to any active neighbor outside this block's strict rect;
+  // for OCR/JPEG blocks, also protect neighbor strict pixels when the neighbor is clearly distinct vertically
   const protectedMask = new Uint8Array(dw * dh);
   if (options?.activeNeighborRects && options.activeNeighborRects.length > 0) {
     for (const nb of options.activeNeighborRects) {
@@ -380,7 +381,7 @@ export function computeSmartErasePatch(
         const db = Math.abs(srcPatch[pIdx + 2] - bgPatch[pIdx + 2]);
         const diff = dr + dg + db;
         const inCore = inCoreY && x >= coreX0 && x <= coreX1;
-        if (inCore ? diff > 2 : diff > 6) {
+        if (inCore ? diff > 4 : diff > 12) {
           rawDiff[idx] = 1;
           anyDiff = true;
         }
@@ -419,6 +420,8 @@ export function computeSmartErasePatch(
       }
 
       // Rescue compact detached components (diacritics, dots) inside outer pad not touching patch boundary
+      const maxDiacriticPx = Math.max(18, Math.round(fontSizeHint * fontSizeHint * scale * scale * 0.28));
+      const diacriticReach = Math.max(2, Math.round(fontSizeHint * 0.26 * scale));
       const visitedRim = new Uint8Array(dw * dh);
       const compIndices = new Int32Array(dw * dh);
       for (let y = 0; y < dh; y++) {
@@ -435,6 +438,7 @@ export function computeSmartErasePatch(
           let cHead = 0;
           let cTail = 0;
           let touchesEdge = false;
+          let minDistStrict = Infinity;
           visitedRim[startIdx] = 1;
           compIndices[cTail++] = startIdx;
           while (cHead < cTail) {
@@ -442,6 +446,10 @@ export function computeSmartErasePatch(
             const cx = cur % dw;
             const cy = (cur - cx) / dw;
             if (cx === 0 || cx === dw - 1 || cy === 0 || cy === dh - 1) touchesEdge = true;
+            const dxS = cx < strictX0 ? strictX0 - cx : cx > strictX1 ? cx - strictX1 : 0;
+            const dyS = cy < strictY0 ? strictY0 - cy : cy > strictY1 ? cy - strictY1 : 0;
+            const dS = Math.max(dxS, dyS);
+            if (dS < minDistStrict) minDistStrict = dS;
             for (let ny = Math.max(0, cy - 1); ny <= Math.min(dh - 1, cy + 1); ny++) {
               for (let nx = Math.max(0, cx - 1); nx <= Math.min(dw - 1, cx + 1); nx++) {
                 const nIdx = ny * dw + nx;
@@ -452,7 +460,7 @@ export function computeSmartErasePatch(
               }
             }
           }
-          if (!touchesEdge) {
+          if (!touchesEdge && cTail <= maxDiacriticPx && minDistStrict <= diacriticReach) {
             for (let i = 0; i < cTail; i++) isTextInk[compIndices[i]] = 1;
           }
         }
@@ -795,8 +803,61 @@ export function computeSmartErasePatch(
   const maxDashLenPx = Math.max(20, Math.round(18 * scale));
   const maxDashGapPx = Math.max(24, Math.round(20 * scale));
 
+  const isVertDashRunIsolated = (startY: number, endY: number, rx: number): boolean => {
+    // A real vertical dashed CAD line sits in open horizontal background;
+    // a letter stem in an adjacent line of text has flanking glyph strokes on the same rows.
+    const innerPad = maxRuleThickness + 2;
+    const outerPad = Math.max(innerPad + 4, Math.round(8 * scale));
+    let totalChecks = 0;
+    let occupiedChecks = 0;
+    const step = Math.max(1, Math.floor((endY - startY + 1) / 6));
+    for (let ry = startY; ry <= endY; ry += step) {
+      const rbgM = getRowBgExt(ry);
+      const rbgMLum = lum(rbgM);
+      for (let d = innerPad; d <= outerPad; d++) {
+        if (rx - d >= 0) {
+          totalChecks++;
+          const pL = getPx(rx - d, ry);
+          if (colorDist(pL, rbgM) > 26 || Math.abs(lum(pL) - rbgMLum) > 16) occupiedChecks++;
+        }
+        if (rx + d < sw) {
+          totalChecks++;
+          const pR = getPx(rx + d, ry);
+          if (colorDist(pR, rbgM) > 26 || Math.abs(lum(pR) - rbgMLum) > 16) occupiedChecks++;
+        }
+      }
+    }
+    return totalChecks === 0 || occupiedChecks / totalChecks <= 0.16;
+  };
+
+  const isHorizDashRunIsolated = (startX: number, endX: number, ry: number, rbg: RGB): boolean => {
+    // A real horizontal dashed line sits in open vertical background;
+    // a crossbar inside a word has glyph strokes directly above and below it.
+    const innerPad = maxRuleThickness + 2;
+    const outerPad = Math.max(innerPad + 4, Math.round(7 * scale));
+    const rbgLum = lum(rbg);
+    let totalChecks = 0;
+    let occupiedChecks = 0;
+    const step = Math.max(1, Math.floor((endX - startX + 1) / 6));
+    for (let rx = startX; rx <= endX; rx += step) {
+      for (let d = innerPad; d <= outerPad; d++) {
+        if (ry - d >= 0) {
+          totalChecks++;
+          const pU = getPx(rx, ry - d);
+          if (colorDist(pU, rbg) > 26 || Math.abs(lum(pU) - rbgLum) > 16) occupiedChecks++;
+        }
+        if (ry + d < sh) {
+          totalChecks++;
+          const pD = getPx(rx, ry + d);
+          if (colorDist(pD, rbg) > 26 || Math.abs(lum(pD) - rbgLum) > 16) occupiedChecks++;
+        }
+      }
+    }
+    return totalChecks === 0 || occupiedChecks / totalChecks <= 0.16;
+  };
+
   const validateDashRuns = (runs: DashRun[], bgRef: RGB): RGB | null => {
-    if (runs.length < 2) return null;
+    if (runs.length < 3) return null;
     const leftCount = runs.filter((r) => r.zone === 'L').length;
     const rightCount = runs.filter((r) => r.zone === 'R').length;
     const hasTwoSidedSupport = leftCount >= 1 && rightCount >= 1;
@@ -816,15 +877,6 @@ export function computeSmartErasePatch(
     if (gaps.length === 0) return null;
     if (gaps.some((g) => g > maxDashGapPx)) return null;
 
-    // Se ci sono solo 2 run (1 a sx e 1 a dx), richiedi lunghezza >= 2 e coerenza stretta
-    if (runs.length === 2) {
-      if (runs[0].len < 2 || runs[1].len < 2) return null;
-      if (colorDist(runs[0].medColor, runs[1].medColor) > 38) return null;
-      if (Math.max(runs[0].len, runs[1].len) > Math.min(runs[0].len, runs[1].len) * 2.2 + 1) {
-        return null;
-      }
-    }
-
     const dashColor = medianRgb(
       runs.map((r) => r.medColor),
       bgRef
@@ -834,7 +886,7 @@ export function computeSmartErasePatch(
     }
 
     const colorAlignedCount = runs.filter((r) => colorDist(r.medColor, dashColor) <= 46).length;
-    if (colorAlignedCount / runs.length < 0.8) return null;
+    if (colorAlignedCount / runs.length < 0.85) return null;
 
     // Controlla regolarità dei tratti principali (supporta anche linea-punto — · — ·)
     const maxLen = Math.max(...runs.map((r) => r.len));
@@ -842,7 +894,7 @@ export function computeSmartErasePatch(
     if (longRuns.length >= 2) {
       const minLong = Math.min(...longRuns.map((r) => r.len));
       const maxLong = Math.max(...longRuns.map((r) => r.len));
-      if (maxLong > minLong * 2.4 + 2) return null;
+      if (maxLong > minLong * 2.2 + 1.5) return null;
     }
 
     return dashColor;
@@ -895,6 +947,12 @@ export function computeSmartErasePatch(
           curStart = -1;
         }
       }
+
+      const externalRuns = runs.filter((r) => r.zone !== 'I');
+      const allExternalIsolated =
+        externalRuns.length > 0 &&
+        externalRuns.every((r) => isHorizDashRunIsolated(r.start, r.end, ry, rbg));
+      if (!allExternalIsolated) continue;
 
       const dashCand = validateDashRuns(runs, rbg);
       if (dashCand) {
@@ -951,6 +1009,12 @@ export function computeSmartErasePatch(
         }
       }
 
+      const externalRuns = runs.filter((r) => r.zone !== 'I');
+      const allExternalIsolated =
+        externalRuns.length > 0 &&
+        externalRuns.every((r) => isVertDashRunIsolated(r.start, r.end, rx));
+      if (!allExternalIsolated) continue;
+
       const dashCand = validateDashRuns(runs, bgRGB);
       if (dashCand) {
         dashedCols.set(x, dashCand);
@@ -973,6 +1037,32 @@ export function computeSmartErasePatch(
   const isGradientBg =
     horizMarginSpread > 16 || (options?.blockSource === 'ocr' && horizMarginSpread > 10);
 
+  // Estimate local background JPEG noise so ringing artifacts never trigger BFS flood-fill leaks
+  let bgNoiseSum = 0;
+  let bgNoiseCnt = 0;
+  for (let y = midY0; y < midY1; y += sampleStepY) {
+    const ry = offY + y;
+    const rbg = rowBg[y];
+    for (let mx = leftMarginStart; mx < leftMarginEnd; mx++) {
+      const d = colorDist(getPx(mx, ry), rbg);
+      if (d <= 28) { bgNoiseSum += d; bgNoiseCnt++; }
+    }
+    for (let mx = rightMarginStart; mx < rightMarginEnd; mx++) {
+      const d = colorDist(getPx(mx, ry), rbg);
+      if (d <= 28) { bgNoiseSum += d; bgNoiseCnt++; }
+    }
+  }
+  const avgBgNoise = bgNoiseCnt >= 6 ? bgNoiseSum / bgNoiseCnt : 2;
+  const isOcrSource = options?.blockSource === 'ocr';
+  const coreDistThresh = isOcrSource
+    ? Math.max(8, Math.min(20, Math.round(7 + avgBgNoise * 1.4)))
+    : Math.max(5, Math.min(14, Math.round(4 + avgBgNoise)));
+  const outerDistThresh = isOcrSource
+    ? Math.max(12, Math.min(28, Math.round(11 + avgBgNoise * 1.6)))
+    : Math.max(8, Math.min(20, Math.round(7 + avgBgNoise)));
+  const coreLumThresh = Math.max(4, Math.round(coreDistThresh * 0.55));
+  const outerLumThresh = Math.max(6, Math.round(outerDistThresh * 0.58));
+
   const topMarginH = Math.max(0, offY - Math.max(0, offY - margin));
   const botMarginH = Math.max(0, Math.min(sh, offY + dh + margin) - (offY + dh));
   let colTopBg: RGB[] | null = null;
@@ -986,14 +1076,24 @@ export function computeSmartErasePatch(
       const rx = offX + x;
       const tSamples: RGB[] = [];
       for (let my = offY - sampleHTop; my < offY; my++) {
-        tSamples.push(getPx(rx, my));
+        const p = getPx(rx, my);
+        if (!textDistinctFromBg || colorDist(p, textRGB) > 36) tSamples.push(p);
       }
       const bSamples: RGB[] = [];
       for (let my = offY + dh; my < offY + dh + sampleHBot; my++) {
-        bSamples.push(getPx(rx, my));
+        const p = getPx(rx, my);
+        if (!textDistinctFromBg || colorDist(p, textRGB) > 36) bSamples.push(p);
       }
-      colTopBg[x] = medianRgb(tSamples, bgRGB);
-      colBotBg[x] = medianRgb(bSamples, bgRGB);
+      const topMed = tSamples.length > 0 ? medianRgb(tSamples, rowBg[0] ?? bgRGB) : (rowBg[0] ?? bgRGB);
+      const botMed = bSamples.length > 0 ? medianRgb(bSamples, rowBg[dh - 1] ?? bgRGB) : (rowBg[dh - 1] ?? bgRGB);
+      // Avoid interpolating straight across a sharp wave/stripe boundary (e.g. orange banner over white page)
+      if (colorDist(topMed, botMed) > 78) {
+        colTopBg[x] = rowBg[0] ?? bgRGB;
+        colBotBg[x] = rowBg[dh - 1] ?? bgRGB;
+      } else {
+        colTopBg[x] = topMed;
+        colBotBg[x] = botMed;
+      }
     }
   }
 
@@ -1031,7 +1131,14 @@ export function computeSmartErasePatch(
         const dLocal = colorDist(px, localBg);
         const dLumLocal = Math.abs(lum(px) - lum(localBg));
         const dText = colorDist(px, textRGB);
-        if (dLocal > 18 || dLumLocal > 10 || (textDistinctFromBg && dText * 1.15 < dLocal)) {
+        if (inCore) {
+          if (dLocal > 18 || dLumLocal > 11 || (textDistinctFromBg && dText * 1.15 < dLocal)) {
+            rawInk[idx] = 1;
+          }
+        } else if (
+          (dLocal > 26 || dLumLocal > 16) &&
+          (!textDistinctFromBg || dText <= dLocal * 1.25)
+        ) {
           rawInk[idx] = 1;
         }
         continue;
@@ -1039,7 +1146,14 @@ export function computeSmartErasePatch(
 
       const dBg = colorDist(px, rbg);
       const dLum = Math.abs(lum(px) - rbgLum);
-      if (inCore ? dBg <= 3 && dLum <= 2 : dBg <= 5 && dLum <= 3) continue;
+      if (inCore ? dBg <= coreDistThresh && dLum <= coreLumThresh : dBg <= outerDistThresh && dLum <= outerLumThresh) {
+        continue;
+      }
+      // Outside the block's strict rect, ignore weak JPEG/edge tints that are clearly closer to background than glyph ink
+      if (!inStrict && textDistinctFromBg) {
+        const dText = colorDist(px, textRGB);
+        if (dBg < 44 && dBg * 1.15 < dText) continue;
+      }
 
       const structColor = lineColor ?? colColor;
       if (structColor) {
@@ -1058,7 +1172,7 @@ export function computeSmartErasePatch(
         const dashDiffersFromText = colorDist(dashColor, textRGB) > 48;
 
         if (!inStrict) {
-          // Fuori dal perimetro stretto del testo: conserva i tratteggi grafici
+          // Fuori dal perimetro stretto del testo: conserva i tratteggi grafici verificati
           if (dashDiffersFromText && dText + 14 < dDash) {
             rawInk[idx] = 1;
           }
@@ -1067,31 +1181,6 @@ export function computeSmartErasePatch(
 
         if (dashDiffersFromText && dDash <= dText + 10) {
           continue;
-        }
-
-        // Se testo e tratteggio hanno colore simile dentro strictMask, verifica se il tratto è sottile e isolato verticalmente/orizzontalmente
-        if (dashRowColor && dDash <= 52) {
-          let vSpan = 1;
-          for (let k = 1; k <= maxRuleThickness + 2 && y - k >= 0; k++) {
-            if (colorDist(getPx(offX + x, offY + y - k), rbg) > 20) vSpan++;
-            else break;
-          }
-          for (let k = 1; k <= maxRuleThickness + 2 && y + k < dh; k++) {
-            if (colorDist(getPx(offX + x, offY + y + k), rbg) > 20) vSpan++;
-            else break;
-          }
-          if (vSpan <= maxRuleThickness) continue;
-        } else if (dashColColor && dDash <= 52) {
-          let hSpan = 1;
-          for (let k = 1; k <= maxRuleThickness + 2 && x - k >= 0; k++) {
-            if (colorDist(getPx(offX + x - k, offY + y), rbg) > 20) hSpan++;
-            else break;
-          }
-          for (let k = 1; k <= maxRuleThickness + 2 && x + k < dw; k++) {
-            if (colorDist(getPx(offX + x + k, offY + y), rbg) > 20) hSpan++;
-            else break;
-          }
-          if (hSpan <= maxRuleThickness) continue;
         }
       }
 
@@ -1134,6 +1223,10 @@ export function computeSmartErasePatch(
   }
 
   const diacriticReachPx = Math.max(2, Math.round(fontSizeHint * 0.25 * scale));
+  const maxDiacriticPixels = Math.max(
+    18,
+    Math.round(fontSizeHint * fontSizeHint * scale * scale * 0.3)
+  );
   const visitedRim = new Uint8Array(dw * dh);
   const compIndices = new Int32Array(dw * dh);
   for (let y = 0; y < dh; y++) {
@@ -1187,7 +1280,12 @@ export function computeSmartErasePatch(
         }
       }
 
-      if (!touchesOuterEdge && !hitsGraphicGuide && minDistToStrict <= diacriticReachPx) {
+      if (
+        !touchesOuterEdge &&
+        !hitsGraphicGuide &&
+        cTail <= maxDiacriticPixels &&
+        minDistToStrict <= diacriticReachPx
+      ) {
         for (let i = 0; i < cTail; i++) {
           isTextInk[compIndices[i]] = 1;
         }
@@ -1220,7 +1318,14 @@ export function computeSmartErasePatch(
         if (neighborInk) break;
       }
       if (neighborInk) {
-        const structOrDashColor = isGradientBg ? undefined : isPixelOnGraphicGuide(x, y);
+        const inStrictDil = x >= strictX0 && x <= strictX1 && y >= strictY0 && y <= strictY1;
+        const structColor = isGradientBg ? undefined : lineRows.get(y) ?? lineCols.get(x);
+        const dashOnlyColor = isGradientBg ? undefined : dashedRows.get(y) ?? dashedCols.get(x);
+        const structOrDashColor =
+          structColor ??
+          (dashOnlyColor && (!inStrictDil || (textDistinctFromBg && colorDist(dashOnlyColor, textRGB) > 48))
+            ? dashOnlyColor
+            : undefined);
         if (structOrDashColor) {
           const px = getPx(offX + x, offY + y);
           if (
@@ -1234,12 +1339,14 @@ export function computeSmartErasePatch(
             ? undefined
             : lineRows.get(y - 1) ??
               lineRows.get(y + 1) ??
-              dashedRows.get(y - 1) ??
-              dashedRows.get(y + 1) ??
               lineCols.get(x - 1) ??
               lineCols.get(x + 1) ??
-              dashedCols.get(x - 1) ??
-              dashedCols.get(x + 1);
+              (!inStrictDil
+                ? dashedRows.get(y - 1) ??
+                  dashedRows.get(y + 1) ??
+                  dashedCols.get(x - 1) ??
+                  dashedCols.get(x + 1)
+                : undefined);
           const px = getPx(offX + x, offY + y);
           if (
             !(

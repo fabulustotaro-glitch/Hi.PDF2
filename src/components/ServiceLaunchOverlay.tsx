@@ -4,6 +4,7 @@ import {
   ComprimiPdfIcon,
   ConvertiPdfIcon,
   EditaPdfIcon,
+  ModelliPdfIcon,
   SicurezzaPdfIcon,
   UnisciPdfIcon,
 } from './ServiceIcons';
@@ -39,6 +40,12 @@ const SERVICE_VISUALS: Record<
     auraClass: 'bg-blue-500/16 dark:bg-blue-500/22',
     ringBorderClass: 'border-blue-500/30 dark:border-blue-400/35',
     labelClass: 'text-blue-700 dark:text-blue-300',
+  },
+  templates: {
+    Icon: ModelliPdfIcon,
+    auraClass: 'bg-violet-500/16 dark:bg-violet-500/22',
+    ringBorderClass: 'border-violet-500/30 dark:border-violet-400/35',
+    labelClass: 'text-violet-700 dark:text-violet-300',
   },
   merge: {
     Icon: UnisciPdfIcon,

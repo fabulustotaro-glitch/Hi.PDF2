@@ -3,7 +3,6 @@ import React, { useRef, useState } from 'react';
 import {
   SERVICE_LABELS,
   type SuiteServiceId,
-  type ToolServiceId,
 } from '../types/suite';
 import { ServiceHandoffMenu } from './ServiceHandoffMenu';
 import { AllServicesGridIcon, EditaPdfIcon } from './ServiceIcons';
@@ -17,7 +16,7 @@ interface DropzoneLandingProps {
   previousService?: SuiteServiceId | null;
   onBackToPreviousService?: () => void;
   onReturnToHome?: () => void;
-  onSelectService?: (target: ToolServiceId) => void;
+  onSelectService?: (target: SuiteServiceId) => void;
 }
 
 export const DropzoneLanding: React.FC<DropzoneLandingProps> = ({
@@ -116,10 +115,10 @@ export const DropzoneLanding: React.FC<DropzoneLandingProps> = ({
         </div>
 
         <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100 sm:text-lg">
-          {isLoading ? 'Analisi e riconoscimento pagine in corso...' : 'Trascina o carica qui il tuo PDF'}
+          {isLoading ? 'Caricamento pagine PDF in corso...' : 'Trascina o carica qui il tuo PDF'}
         </h2>
         <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400 sm:text-sm">
-          Supporta PDF nativi multi-pagina e documenti scansionati tramite OCR integrato.
+          Supporta PDF nativi multi-pagina e scansioni attivabili manualmente con il pulsante OCR/IMAGE.
         </p>
 
         <div className="mt-5 flex w-full max-w-full flex-col items-stretch justify-center gap-2.5 sm:mt-6 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">

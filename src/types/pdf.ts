@@ -2,6 +2,13 @@ export type FontFamilyKind = 'sans' | 'serif' | 'mono';
 
 export type TextSource = 'native' | 'ocr' | 'added';
 
+export interface TextBlockOrientation {
+  ux: number;
+  uy: number;
+  dxFromBoxX: number;
+  dyFromBoxY: number;
+}
+
 export interface TextBlock {
   id: string;
   pageId: string;
@@ -15,11 +22,17 @@ export interface TextBlock {
   height: number;
   /** Baseline Y in viewport points (scale = 1) */
   baselineY: number;
+  /** Text reading orientation & baseline anchor offset from block top-left */
+  orientation?: TextBlockOrientation;
   originalText: string;
   text: string;
   fontSize: number;
   /** Exact unrounded font size in viewport points as extracted from PDF text matrix */
   exactFontSize?: number;
+  /** Original font size before user resizing, for proportional calibration & restore */
+  originalFontSize?: number;
+  /** Original baselineY - y offset before user resizing */
+  originalBaselineOffset?: number;
   /** Horizontal scaling ratio (runScale / upScale) from PDF text matrix when condensed/expanded */
   fontScaleX?: number;
   fontFamily: FontFamilyKind;
@@ -39,7 +52,7 @@ export interface TextBlock {
   pdfBaseFontName?: string;
   /** Exact CSS typeface string used by PDF.js when rendering non-embedded/system fonts */
   pdfSystemCss?: string;
-  /** Exact systemFontInfo.loadedName registered by PDF.js in document.fonts */
+  /** Exact systemFontInfo.loadedName registered by PDF.js in PDF.js document.fonts */
   pdfSystemLoadedName?: string;
   /** Clean readable name of the original PDF font (without subset prefix or style suffix) */
   originalFontLabel?: string;

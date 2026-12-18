@@ -25,6 +25,7 @@ import { ServiceHubLanding } from './components/ServiceHubLanding';
 import { AllServicesGridIcon, HiPdfLogoIcon } from './components/ServiceIcons';
 import { StudioToolbar } from './components/StudioToolbar';
 import { SuiteServiceWorkspace } from './components/SuiteServiceWorkspace';
+import { TemplatesWorkspace } from './components/TemplatesWorkspace';
 import { ThemeToggleButton } from './components/ThemeToggleButton';
 import {
   HeaderCompactOverflowMenu,
@@ -49,7 +50,11 @@ import {
   renderPageCanvasForAnalysis,
 } from './utils/ocrEngine';
 import { exportDocument, formatBytes } from './utils/pdfExporter';
-import { clearRegisteredPdfFonts, resolveInheritedDocumentFont } from './utils/fontStyle';
+import {
+  clearRegisteredPdfFonts,
+  measureBlockVisualBounds,
+  resolveInheritedDocumentFont,
+} from './utils/fontStyle';
 import {
   clearDirtyFallbackTracking,
   ensureImageDataUrlsLoaded,
@@ -64,12 +69,15 @@ import {
   createSamplePdfBytes,
   ensureReadableTextColor,
   generateId,
+  getEffectiveBlockOrientation,
   hasGarbledNativeText,
   hydratePendingPdfPages,
   loadPdfDocument,
   loadTextOnlyPdfDocument,
   loadTextlessPdfDocument,
-  rotateBlockOrientationMeta90CW,
+  registerBlockOrientationMeta,
+  rescaleBlockOrientationForBounds,
+  rotateBlockOrientation90CWOnBlock,
   sampleBackgroundColorFromCanvas,
   sampleTextAndBackgroundColors,
 } from './utils/pdfLoader';
@@ -85,6 +93,7 @@ function clonePages(pages: PdfPageModel[]): PdfPageModel[] {
     ...p,
     blocks: p.blocks.map((b) => ({
       ...b,
+      orientation: b.orientation ? { ...b.orientation } : undefined,
       maskRect: { ...b.maskRect },
     })),
     images: p.images?.map((img) => ({
@@ -159,7 +168,6 @@ interface SavedEditorDocSession {
   selectedImageIds: string[];
   zoom: number;
   scrollTop: number;
-  needsAutoAnalysis: boolean;
   isTrialDocument?: boolean;
 }
 
@@ -203,6 +211,7 @@ export default function App() {
   const pendingInitialFitRef = useRef(false);
   const gentleFocusTimerRef = useRef<number | null>(null);
   const lastProgrammaticScrollAtRef = useRef<number>(0);
+  const preDragBlockColorMapRef = useRef<Map<string, string>>(new Map());
 
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const activeDocIdRef = useRef<string | null>(null);
@@ -364,12 +373,7 @@ export default function App() {
   const [isRunningOcr, setIsRunningOcr] = useState(false);
   const [ocrProgress, setOcrProgress] = useState(0);
   const [isAnalyzingImages, setIsAnalyzingImages] = useState(false);
-  const autoAnalysisTokenRef = useRef(0);
-  const [autoAnalysisStatus, setAutoAnalysisStatus] = useState<{
-    label: string;
-    current: number;
-    total: number;
-  } | null>(null);
+  const docLoadTokenRef = useRef(0);
 
   const [isFindOpen, setIsFindOpen] = useState(false);
   const [isExportOpen, setIsExportOpen] = useState(false);
@@ -653,177 +657,6 @@ export default function App() {
     []
   );
 
-  const runAutoDocumentAnalysis = useCallback(
-    async (
-      doc: pdfjsLib.PDFDocumentProxy,
-      _bytes: Uint8Array,
-      docId: string,
-      analysisToken: number,
-      pendingHydrationPromise: Promise<unknown> | null
-    ) => {
-      const isCancelledOrInactive = () =>
-        docTokensRef.current.get(docId) !== analysisToken ||
-        activeDocIdRef.current !== docId ||
-        autoAnalysisTokenRef.current !== analysisToken;
-
-      // Attende che Pagina 1 completi il primo rendering e paint prima della scansione OCR in background
-      await new Promise((resolve) => window.setTimeout(resolve, 90));
-      if (isCancelledOrInactive()) return;
-
-      const analyzedPageIds = new Set<string>();
-      const workerBox: { current: Worker | null } = { current: null };
-
-      const processQueue = async (candidates: PdfPageModel[]) => {
-        const actionable = candidates.filter(
-          (p) => !p.isLazyPending && !analyzedPageIds.has(p.id) && pageNeedsAutoTextRecognition(p)
-        );
-        if (actionable.length === 0) return;
-
-        // Ordina le pagine OCR a partire da quella attiva
-        const focusIdx = activePageIndexRef.current;
-        const ordered = [...actionable].sort((a, b) => {
-          const idxA = pagesRef.current.findIndex((x) => x.id === a.id);
-          const idxB = pagesRef.current.findIndex((x) => x.id === b.id);
-          return Math.abs(idxA - focusIdx) - Math.abs(idxB - focusIdx);
-        });
-
-        if (!workerBox.current) {
-          setAutoAnalysisStatus({
-            label: 'Scansione OCR testo automatica',
-            current: 0,
-            total: ordered.length,
-          });
-          workerBox.current = await createOcrWorker('ita+eng');
-          if (isCancelledOrInactive()) return;
-        }
-
-        for (let stepIdx = 0; stepIdx < ordered.length; stepIdx++) {
-          if (isCancelledOrInactive()) break;
-          const targetMeta = ordered[stepIdx];
-          analyzedPageIds.add(targetMeta.id);
-
-          const latestPage = pagesRef.current.find((p) => p.id === targetMeta.id);
-          if (!latestPage || latestPage.isLazyPending || !pageNeedsAutoTextRecognition(latestPage)) {
-            continue;
-          }
-
-          setAutoAnalysisStatus({
-            label: 'Scansione OCR testo automatica',
-            current: stepIdx + 1,
-            total: ordered.length,
-          });
-
-          const { canvas, scale } = await renderPageCanvasForAnalysis(doc, latestPage, 1.55, null);
-          try {
-            if (isCancelledOrInactive() || !workerBox.current) break;
-
-            const addedOcrBlocks = await recognizeTextFromCanvasWithWorker(
-              workerBox.current,
-              canvas,
-              scale,
-              latestPage
-            );
-            if (isCancelledOrInactive()) break;
-            const replaceGarbled = hasGarbledNativeText(latestPage.blocks);
-
-            const applyRecognitionToPage = (p: PdfPageModel): PdfPageModel => {
-              if (p.id !== targetMeta.id) return p;
-              const preservedExisting = p.blocks.filter(
-                (b) => b.source !== 'ocr' || b.isModified || b.isDeleted
-              );
-              const preservedIds = new Set(preservedExisting.map((b) => b.id));
-              const freshOcr = addedOcrBlocks.filter(
-                (nb) =>
-                  !preservedIds.has(nb.id) &&
-                  !preservedExisting.some(
-                    (eb) =>
-                      eb.source === 'ocr' &&
-                      Math.abs(eb.maskRect.x - nb.maskRect.x) < 4 &&
-                      Math.abs(eb.maskRect.y - nb.maskRect.y) < 4
-                  )
-              );
-              const baseExisting = replaceGarbled
-                ? preservedExisting.filter((b) => b.source === 'added' || b.isModified || b.isDeleted)
-                : preservedExisting;
-              const mergedBlocks = [...baseExisting, ...freshOcr];
-
-              // Se la pagina era già stata segmentata prima che arrivassero i blocchi OCR,
-              // rimuovi eventuali riquadri seg_* non modificati che catturavano testo appena riconosciuto.
-              let cleanedImages = p.images;
-              if (p.imagesSegmented && p.images && addedOcrBlocks.length > 0) {
-                const activeOcr = mergedBlocks.filter((b) => !b.isDeleted && b.source === 'ocr');
-                cleanedImages = p.images.filter((img) => {
-                  if (img.isDeleted || img.isModified || !img.id.startsWith('seg_') || img.id.startsWith('seg_line_')) {
-                    return true;
-                  }
-                  const imgArea = Math.max(1, img.width * img.height);
-                  let coveredArea = 0;
-                  for (const tb of activeOcr) {
-                    const ox = Math.max(0, Math.min(img.x + img.width, tb.x + tb.width) - Math.max(img.x, tb.x));
-                    const oy = Math.max(0, Math.min(img.y + img.height, tb.y + tb.height) - Math.max(img.y, tb.y));
-                    coveredArea += ox * oy;
-                  }
-                  return coveredArea / imgArea < 0.48;
-                });
-              }
-
-              return {
-                ...p,
-                blocks: mergedBlocks,
-                images: cleanedImages,
-                hasNativeText: p.hasNativeText || addedOcrBlocks.length > 0,
-                ocrExecuted: true,
-              };
-            };
-
-            applyHydrationOrAnalysisForDoc(
-              docId,
-              analysisToken,
-              (prev) => prev.map(applyRecognitionToPage),
-              true
-            );
-          } finally {
-            canvas.width = 0;
-            canvas.height = 0;
-          }
-
-          await new Promise((resolve) => window.setTimeout(resolve, 16));
-        }
-      };
-
-      let completedAll = false;
-      try {
-        // Phase 1: Immediately run OCR on already-parsed pages (Pages 1 & 2)
-        await processQueue(pagesRef.current);
-        if (isCancelledOrInactive()) return;
-
-        // Phase 2: Once remaining lazy pages finish hydrating, run OCR on them too
-        if (pendingHydrationPromise) {
-          await pendingHydrationPromise;
-          if (isCancelledOrInactive()) return;
-          await processQueue(pagesRef.current);
-          if (isCancelledOrInactive()) return;
-        }
-        completedAll = true;
-      } catch (err) {
-        console.error('Scansione OCR automatica non completata:', err);
-      } finally {
-        if (workerBox.current) {
-          void workerBox.current.terminate();
-          workerBox.current = null;
-        }
-        if (autoAnalysisTokenRef.current === analysisToken) {
-          setAutoAnalysisStatus(null);
-        }
-        if (!completedAll) {
-          const saved = savedSessionsRef.current.get(docId);
-          if (saved) saved.needsAutoAnalysis = true;
-        }
-      }
-    },
-    [applyHydrationOrAnalysisForDoc]
-  );
-
   const snapshotActiveSession = useCallback(() => {
     const curId = activeDocIdRef.current;
     const curPdfDoc = pdfDocRef.current;
@@ -831,9 +664,6 @@ export default function App() {
     if (!curId || !curPdfDoc || !curBytes) return;
 
     const currentPages = pagesRef.current;
-    const stillNeedsAnalysis = currentPages.some(
-      (p) => p.isLazyPending || pageNeedsAutoTextRecognition(p)
-    );
 
     const snapshot: SavedEditorDocSession = {
       id: curId,
@@ -855,7 +685,6 @@ export default function App() {
       selectedImageIds: selectedImageIdsRef.current,
       zoom: zoomRef.current,
       scrollTop: mainScrollRef.current?.scrollTop ?? 0,
-      needsAutoAnalysis: stillNeedsAnalysis,
       isTrialDocument: activeDocIsTrialRef.current,
     };
     savedSessionsRef.current.set(curId, snapshot);
@@ -868,9 +697,8 @@ export default function App() {
       textOnlyLoadTokenRef.current += 1;
       textOnlyInFlightRef.current = null;
       imageRedactionTokenRef.current += 1;
-      const analysisToken = ++autoAnalysisTokenRef.current;
-      docTokensRef.current.set(session.id, analysisToken);
-      setAutoAnalysisStatus(null);
+      const loadToken = ++docLoadTokenRef.current;
+      docTokensRef.current.set(session.id, loadToken);
       pageElementRefs.current.clear();
 
       activeDocIdRef.current = session.id;
@@ -934,18 +762,8 @@ export default function App() {
           mainScrollRef.current.scrollTop = targetScrollTop;
         }
       });
-
-      if (session.needsAutoAnalysis) {
-        void runAutoDocumentAnalysis(
-          session.pdfDoc,
-          session.originalBytes,
-          session.id,
-          analysisToken,
-          null
-        );
-      }
     },
-    [runAutoDocumentAnalysis]
+    []
   );
 
   const createPageMergerForBatch = (
@@ -975,7 +793,7 @@ export default function App() {
           exactHeightPt: rotated.exactWidthPt,
           extraRotation: (rotated.extraRotation + 90) % 360,
           blocks: rotated.blocks.map((b) => {
-            rotateBlockOrientationMeta90CW(b.id, b.height);
+            const nextOrient = rotateBlockOrientation90CWOnBlock(b, b.height);
             const rotBox = rotateRect90CW(
               { x: b.x, y: b.y, width: b.width, height: b.height },
               oldH
@@ -984,6 +802,7 @@ export default function App() {
             return {
               ...b,
               ...rotBox,
+              orientation: nextOrient,
               baselineY: rotBox.y + Math.min(rotBox.height, effFontSz * 0.82),
               maskRect: rotateRect90CW(b.maskRect, oldH),
             };
@@ -1031,15 +850,14 @@ export default function App() {
         textOnlyInFlightRef.current = null;
         imageRedactionTokenRef.current += 1;
         lastSyncedImageRedactionSigRef.current = '';
-        const analysisToken = ++autoAnalysisTokenRef.current;
-        setAutoAnalysisStatus(null);
+        const loadToken = ++docLoadTokenRef.current;
         pageElementRefs.current.clear();
 
         const primaryDocId = generateId('doc');
         if (primary.sourceFile) {
           fileOriginEditorDocIdRef.current.set(primary.sourceFile, primaryDocId);
         }
-        docTokensRef.current.set(primaryDocId, analysisToken);
+        docTokensRef.current.set(primaryDocId, loadToken);
 
         activeDocIdRef.current = primaryDocId;
         setActiveDocId(primaryDocId);
@@ -1111,31 +929,22 @@ export default function App() {
           }
         });
 
-        const pendingHydrationPromise =
-          pendingPages.length > 0
-            ? hydratePendingPdfPages(
-                doc,
-                pendingPages,
-                (parsedBatch) => {
-                  const byId = new Map(parsedBatch.map((bp) => [bp.id, bp]));
-                  applyHydrationOrAnalysisForDoc(
-                    primaryDocId,
-                    analysisToken,
-                    (prev) => prev.map(createPageMergerForBatch(byId)),
-                    true
-                  );
-                },
-                () => docTokensRef.current.get(primaryDocId) !== analysisToken
-              )
-            : null;
-
-        void runAutoDocumentAnalysis(
-          doc,
-          primary.bytes,
-          primaryDocId,
-          analysisToken,
-          pendingHydrationPromise
-        );
+        if (pendingPages.length > 0) {
+          void hydratePendingPdfPages(
+            doc,
+            pendingPages,
+            (parsedBatch) => {
+              const byId = new Map(parsedBatch.map((bp) => [bp.id, bp]));
+              applyHydrationOrAnalysisForDoc(
+                primaryDocId,
+                loadToken,
+                (prev) => prev.map(createPageMergerForBatch(byId)),
+                true
+              );
+            },
+            () => docTokensRef.current.get(primaryDocId) !== loadToken
+          );
+        }
 
         const extraEntries = entries.slice(1);
         const extraFiles = options?.extraFiles ?? [];
@@ -1146,9 +955,9 @@ export default function App() {
               name: string;
               sourceFile?: File;
             }) => {
-              if (autoAnalysisTokenRef.current !== analysisToken) return;
+              if (docLoadTokenRef.current !== loadToken) return;
               const extraParsed = await loadPdfDocument(extra.bytes, { initialPagesLimit: 1 });
-              if (autoAnalysisTokenRef.current !== analysisToken) {
+              if (docLoadTokenRef.current !== loadToken) {
                 void extraParsed.pdfDoc?.loadingTask?.destroy?.();
                 return;
               }
@@ -1156,7 +965,7 @@ export default function App() {
               if (extra.sourceFile) {
                 fileOriginEditorDocIdRef.current.set(extra.sourceFile, extraDocId);
               }
-              docTokensRef.current.set(extraDocId, analysisToken);
+              docTokensRef.current.set(extraDocId, loadToken);
 
               let extraZoom = 1.05;
               if (window.innerWidth < 1024 && extraParsed.pages[0]) {
@@ -1183,7 +992,6 @@ export default function App() {
                 selectedImageIds: [],
                 zoom: extraZoom,
                 scrollTop: 0,
-                needsAutoAnalysis: true,
                 isTrialDocument: isTrialBatch,
               });
 
@@ -1200,23 +1008,23 @@ export default function App() {
                     const byId = new Map(parsedBatch.map((bp) => [bp.id, bp]));
                     applyHydrationOrAnalysisForDoc(
                       extraDocId,
-                      analysisToken,
+                      loadToken,
                       (prev) => prev.map(createPageMergerForBatch(byId)),
                       true
                     );
                   },
-                  () => docTokensRef.current.get(extraDocId) !== analysisToken
+                  () => docTokensRef.current.get(extraDocId) !== loadToken
                 );
               }
             };
 
             try {
               for (const extra of extraEntries) {
-                if (autoAnalysisTokenRef.current !== analysisToken) break;
+                if (docLoadTokenRef.current !== loadToken) break;
                 await registerExtraEntry(extra);
               }
               for (const file of extraFiles) {
-                if (autoAnalysisTokenRef.current !== analysisToken) break;
+                if (docLoadTokenRef.current !== loadToken) break;
                 const bytes = new Uint8Array(await file.arrayBuffer());
                 await registerExtraEntry({ bytes, name: file.name, sourceFile: file });
               }
@@ -1235,7 +1043,7 @@ export default function App() {
         setIsLoading(false);
       }
     },
-    [applyHydrationOrAnalysisForDoc, computeFitZoom, runAutoDocumentAnalysis, snapshotActiveSession]
+    [applyHydrationOrAnalysisForDoc, computeFitZoom, snapshotActiveSession]
   );
 
   const handleFilesSelected = useCallback(
@@ -1852,6 +1660,14 @@ export default function App() {
                   color: resolvedColor,
                 };
               }
+              const origFontSize = b.originalFontSize ?? (b.exactFontSize ?? b.fontSize);
+              const prevFontSize = b.exactFontSize ?? b.fontSize;
+              const prevBaselineOffset =
+                typeof b.baselineY === 'number' && Number.isFinite(b.baselineY)
+                  ? b.baselineY - b.y
+                  : prevFontSize * 0.82;
+              const origBaselineOffset = b.originalBaselineOffset ?? prevBaselineOffset;
+
               // Se l'utente ripristina esplicitamente "Font originale" senza specificare stile,
               // ripristina anche peso e corsivo originali di ogni singolo blocco.
               const restoreStylePatch: Partial<TextBlock> =
@@ -1863,9 +1679,61 @@ export default function App() {
                       isItalic: b.originalIsItalic ?? b.isItalic,
                     }
                   : {};
+              const targetY = patch.y ?? b.y;
               const syncedSizePatch: Partial<TextBlock> =
-                patch.fontSize !== undefined ? { exactFontSize: patch.fontSize } : {};
-              return { ...b, ...autoColors, ...patch, ...syncedSizePatch, ...restoreStylePatch };
+                patch.fontSize !== undefined
+                  ? (() => {
+                      const ratio =
+                        prevFontSize > 0.5
+                          ? Math.max(0.72, Math.min(0.92, prevBaselineOffset / prevFontSize))
+                          : 0.82;
+                      return {
+                        exactFontSize: patch.fontSize,
+                        originalFontSize: origFontSize,
+                        originalBaselineOffset: origBaselineOffset,
+                        baselineY: Number((targetY + patch.fontSize * ratio).toFixed(2)),
+                      };
+                    })()
+                  : patch.y !== undefined
+                    ? {
+                        baselineY: Number((targetY + prevBaselineOffset).toFixed(2)),
+                      }
+                    : {};
+              const nextBlock: TextBlock = {
+                ...b,
+                ...autoColors,
+                ...patch,
+                ...syncedSizePatch,
+                ...restoreStylePatch,
+              };
+              const affectsGeometry =
+                patch.fontSize !== undefined ||
+                patch.fontFamily !== undefined ||
+                patch.useOriginalFont !== undefined ||
+                patch.isBold !== undefined ||
+                patch.isItalic !== undefined ||
+                patch.text !== undefined;
+              if (!affectsGeometry) {
+                return nextBlock;
+              }
+              const bounds = measureBlockVisualBounds(
+                nextBlock,
+                getEffectiveBlockOrientation(nextBlock)
+              );
+              const nextW = Number(bounds.width.toFixed(2));
+              const nextH = Number(bounds.height.toFixed(2));
+              const rescaledOrient = rescaleBlockOrientationForBounds(
+                b,
+                nextW,
+                nextH,
+                nextBlock.exactFontSize ?? nextBlock.fontSize
+              );
+              return {
+                ...nextBlock,
+                width: nextW,
+                height: nextH,
+                ...(rescaledOrient ? { orientation: rescaledOrient } : {}),
+              };
             }),
           };
         });
@@ -1919,18 +1787,40 @@ export default function App() {
               Math.abs(b.x - b.maskRect.x) < 0.1 && Math.abs(b.y - b.maskRect.y) < 0.1;
             const matchesOriginalStyle =
               (b.originalIsBold === undefined || b.isBold === b.originalIsBold) &&
-              (b.originalIsItalic === undefined || b.isItalic === b.originalIsItalic);
+              (b.originalIsItalic === undefined || b.isItalic === b.originalIsItalic) &&
+              b.useOriginalFont !== false;
+            const matchesOriginalSize =
+              b.originalFontSize === undefined ||
+              Math.abs((b.exactFontSize ?? b.fontSize) - b.originalFontSize) <= 0.05;
             const revertsToOriginal =
               b.source !== 'added' &&
               newText === b.originalText &&
               matchesOriginalPos &&
-              matchesOriginalStyle;
-            return {
+              matchesOriginalStyle &&
+              matchesOriginalSize;
+            const updated: TextBlock = {
               ...b,
               text: newText,
               isModified: revertsToOriginal ? false : true,
               backgroundColor: revertsToOriginal ? b.backgroundColor : resolvedBg,
               color: revertsToOriginal ? b.color : resolvedColor,
+            };
+            const bounds = revertsToOriginal
+              ? { width: b.maskRect.width, height: b.maskRect.height }
+              : measureBlockVisualBounds(updated, getEffectiveBlockOrientation(updated));
+            const nextW = Number(bounds.width.toFixed(2));
+            const nextH = Number(bounds.height.toFixed(2));
+            const rescaledOrient = rescaleBlockOrientationForBounds(
+              b,
+              nextW,
+              nextH,
+              updated.exactFontSize ?? updated.fontSize
+            );
+            return {
+              ...updated,
+              width: nextW,
+              height: nextH,
+              ...(rescaledOrient ? { orientation: rescaledOrient } : {}),
             };
           }),
         };
@@ -2038,31 +1928,49 @@ export default function App() {
         if (p.id !== pageId) return p;
         return {
           ...p,
-          blocks: p.blocks.map((b) =>
-            idSet.has(b.id)
-              ? {
-                  ...b,
-                  text: b.originalText,
-                  isDeleted: false,
-                  isModified: false,
-                  isBold: b.originalIsBold ?? b.isBold,
-                  isItalic: b.originalIsItalic ?? b.isItalic,
-                  useOriginalFont:
-                    b.source === 'native' ||
-                    b.source === 'ocr' ||
-                    Boolean(b.pdfFontName || b.originalFontLabel || b.pdfBaseFontName)
-                      ? true
-                      : b.useOriginalFont,
-                  x: b.maskRect.x,
-                  y: b.maskRect.y,
-                  baselineY:
-                    (typeof b.baselineY === 'number' && Number.isFinite(b.baselineY)
-                      ? b.baselineY
-                      : b.y + (b.exactFontSize ?? b.fontSize) * 0.82) +
-                    (b.maskRect.y - b.y),
-                }
-              : b
-          ),
+          blocks: p.blocks.map((b) => {
+            if (!idSet.has(b.id)) return b;
+            const restoredSize = b.originalFontSize ?? b.fontSize;
+            const restoredBaseOffset =
+              typeof b.originalBaselineOffset === 'number' && Number.isFinite(b.originalBaselineOffset)
+                ? b.originalBaselineOffset
+                : (typeof b.baselineY === 'number' && Number.isFinite(b.baselineY)
+                    ? b.baselineY - b.y
+                    : restoredSize * 0.82);
+            const restoredW = b.maskRect.width;
+            const restoredH = b.maskRect.height;
+            const restoredOrient = rescaleBlockOrientationForBounds(
+              b,
+              restoredW,
+              restoredH,
+              restoredSize
+            );
+            return {
+              ...b,
+              text: b.originalText,
+              isDeleted: false,
+              isModified: false,
+              fontSize:
+                restoredSize < 6
+                  ? Number(restoredSize.toFixed(2))
+                  : Number(restoredSize.toFixed(1)),
+              exactFontSize: restoredSize,
+              isBold: b.originalIsBold ?? b.isBold,
+              isItalic: b.originalIsItalic ?? b.isItalic,
+              useOriginalFont:
+                b.source === 'native' ||
+                b.source === 'ocr' ||
+                Boolean(b.pdfFontName || b.originalFontLabel || b.pdfBaseFontName)
+                  ? true
+                  : b.useOriginalFont,
+              x: b.maskRect.x,
+              y: b.maskRect.y,
+              width: restoredW,
+              height: restoredH,
+              baselineY: Number((b.maskRect.y + restoredBaseOffset).toFixed(2)),
+              ...(restoredOrient ? { orientation: restoredOrient } : {}),
+            };
+          }),
         };
       });
       commitPages(next);
@@ -2084,12 +1992,18 @@ export default function App() {
           typeof src.baselineY === 'number' && Number.isFinite(src.baselineY)
             ? src.baselineY
             : src.y + (src.exactFontSize ?? src.fontSize) * 0.82;
+        const srcOrient = getEffectiveBlockOrientation(src);
+        const copiedOrient = srcOrient ? { ...srcOrient } : undefined;
+        if (copiedOrient) {
+          registerBlockOrientationMeta(copyId, copiedOrient);
+        }
         const copy: TextBlock = {
           ...src,
           id: copyId,
           x: nextX,
           y: nextY,
           baselineY: srcBaselineY + deltaY,
+          ...(copiedOrient ? { orientation: copiedOrient } : {}),
           isDeleted: false,
           isModified: true,
           source: 'added',
@@ -2196,29 +2110,49 @@ export default function App() {
           blocks: p.blocks.map((b) => {
             const targetMove = moveMap.get(b.id);
             if (!targetMove) return b;
+
+            const clampedX = Math.max(0, Math.min(p.width - 10, targetMove.x));
+            const clampedY = Math.max(0, Math.min(p.height - 10, targetMove.y));
+
             let autoColors: Partial<TextBlock> = {};
-            if (
-              canvas &&
-              canvas.width > 0 &&
-              !b.isModified &&
-              !b.isDeleted &&
-              b.source === 'native'
-            ) {
-              const sampled = sampleTextAndBackgroundColors(canvas, b.maskRect, scale);
-              const resolvedBg =
-                b.backgroundColor === '#ffffff' ? sampled.backgroundColor : b.backgroundColor;
-              const resolvedColor = ensureReadableTextColor(
-                b.color === '#0f172a' ? sampled.textColor : b.color,
-                resolvedBg
+            if (canvas && canvas.width > 0 && !b.isDeleted) {
+              let baseFg = preDragBlockColorMapRef.current.get(b.id);
+              let baseBg = b.backgroundColor || '#ffffff';
+
+              if (!baseFg) {
+                if (!b.isModified && b.source !== 'added') {
+                  const sampledOrig = sampleTextAndBackgroundColors(canvas, b.maskRect, scale);
+                  baseFg = b.color === '#0f172a' ? sampledOrig.textColor : b.color;
+                  if (baseBg === '#ffffff') {
+                    baseBg = sampledOrig.backgroundColor;
+                  }
+                } else {
+                  baseFg = b.color || '#0f172a';
+                }
+                preDragBlockColorMapRef.current.set(b.id, baseFg);
+              }
+
+              const destBg = sampleBackgroundColorFromCanvas(
+                canvas,
+                {
+                  x: clampedX,
+                  y: clampedY,
+                  width: Math.max(8, b.width),
+                  height: Math.max(8, b.height),
+                },
+                scale
               );
+              const resolvedColor = ensureReadableTextColor(baseFg, destBg);
               autoColors = {
-                backgroundColor: resolvedBg,
+                ...(b.isModified ? {} : { backgroundColor: baseBg }),
                 color: resolvedColor,
               };
             }
 
-            const clampedX = Math.max(0, Math.min(p.width - 10, targetMove.x));
-            const clampedY = Math.max(0, Math.min(p.height - 10, targetMove.y));
+            if (recordHistory) {
+              preDragBlockColorMapRef.current.delete(b.id);
+            }
+
             const deltaY = clampedY - b.y;
             const effFont = b.exactFontSize ?? b.fontSize;
             const curBaseline = Number.isFinite(b.baselineY) ? b.baselineY : b.y + effFont * 0.82;
@@ -2391,7 +2325,7 @@ export default function App() {
           exactHeightPt: p.exactWidthPt,
           extraRotation: (p.extraRotation + 90) % 360,
           blocks: p.blocks.map((b) => {
-            rotateBlockOrientationMeta90CW(b.id, b.height);
+            const nextOrient = rotateBlockOrientation90CWOnBlock(b, b.height);
             const rotBox = rotateRect90CW(
               { x: b.x, y: b.y, width: b.width, height: b.height },
               oldH
@@ -2401,6 +2335,7 @@ export default function App() {
             return {
               ...b,
               ...rotBox,
+              orientation: nextOrient,
               baselineY: rotBox.y + Math.min(rotBox.height, effFontSz * 0.82),
               maskRect: rotMask,
             };
@@ -2820,12 +2755,30 @@ export default function App() {
                 resolvedColor = ensureReadableTextColor(sampled.textColor, resolvedBg);
               }
             }
-            return {
+            const updated: TextBlock = {
               ...b,
               text: b.text.replace(regex, replacement),
               backgroundColor: resolvedBg,
               color: resolvedColor,
               isModified: true,
+            };
+            const bounds = measureBlockVisualBounds(
+              updated,
+              getEffectiveBlockOrientation(updated)
+            );
+            const nextW = Number(bounds.width.toFixed(2));
+            const nextH = Number(bounds.height.toFixed(2));
+            const rescaledOrient = rescaleBlockOrientationForBounds(
+              b,
+              nextW,
+              nextH,
+              updated.exactFontSize ?? updated.fontSize
+            );
+            return {
+              ...updated,
+              width: nextW,
+              height: nextH,
+              ...(rescaledOrient ? { orientation: rescaledOrient } : {}),
             };
           }),
         };
@@ -2896,8 +2849,7 @@ export default function App() {
     textOnlyLoadTokenRef.current += 1;
     textOnlyInFlightRef.current = null;
     textOnlyPdfDocRef.current = null;
-    autoAnalysisTokenRef.current += 1;
-    setAutoAnalysisStatus(null);
+    docLoadTokenRef.current += 1;
     imageRedactionTokenRef.current += 1;
     lastSyncedImageRedactionSigRef.current = '';
     savedEditorScrollRef.current = { top: 0, left: 0 };
@@ -3041,6 +2993,9 @@ export default function App() {
         clearLoadedPdfState();
         return;
       }
+      if (targetService === 'templates') {
+        return;
+      }
       const fresh = createInitialSuiteWorkspacesState();
       setSuiteState((prev) => ({
         ...prev,
@@ -3048,6 +3003,13 @@ export default function App() {
       }));
     },
     [clearLoadedPdfState]
+  );
+
+  const handleOpenTemplateInEditor = useCallback(
+    async (bytes: Uint8Array, name: string) => {
+      await openPdfBatch([{ bytes, name }], { isTrialDocument: false });
+    },
+    [openPdfBatch]
   );
 
   const handleClearAllServices = useCallback(() => {
@@ -3127,6 +3089,10 @@ export default function App() {
         });
       }
       setActiveService(targetService);
+
+      if (targetService === 'templates') {
+        return;
+      }
 
       if (targetService === 'edit') {
         const originDocId = fileOriginEditorDocIdRef.current.get(file);
@@ -3337,12 +3303,32 @@ export default function App() {
     [pages]
   );
 
-  // Build textlessPdfDoc lazily ONLY once user edits/deletes native text
+  const needsTextlessDoc = useMemo(
+    () =>
+      hasNativeTextEdits ||
+      ((hasAnyImageEdits || selectedImageIds.length > 0) &&
+        pages.some(
+          (p) =>
+            p.hasNativeText &&
+            Boolean(
+              p.images?.some(
+                (img) =>
+                  !img.isDeleted &&
+                  (!img.pdfObjId || img.kind === 'mask' || img.isSegmentedSubImage)
+              )
+            )
+        )),
+    [hasNativeTextEdits, hasAnyImageEdits, selectedImageIds.length, pages]
+  );
+  const needsTextlessDocRef = useRef(needsTextlessDoc);
+  needsTextlessDocRef.current = needsTextlessDoc;
+
+  // Build textlessPdfDoc lazily when editing native text OR isolating fallback/mask/segmented images on native text pages
   useEffect(() => {
-    if (!originalBytes || !pdfDoc || !hasNativeTextEdits) return;
-    if (textlessPdfDocRef.current || imageRedactionSignature) return;
+    if (!originalBytes || !pdfDoc || !needsTextlessDoc) return;
+    if (textlessPdfDocRef.current) return;
     void ensureTextlessPdfDoc(originalBytes);
-  }, [originalBytes, pdfDoc, hasNativeTextEdits, imageRedactionSignature, ensureTextlessPdfDoc]);
+  }, [originalBytes, pdfDoc, needsTextlessDoc, ensureTextlessPdfDoc]);
 
   // Build pure vector textOnlyPdfDoc lazily as soon as an image is selected or edited
   // so native text above sliding/edited images preserves 100% original spacing and glyph sizes
@@ -3360,7 +3346,7 @@ export default function App() {
       }
       textlessLoadTokenRef.current += 1;
       textOnlyLoadTokenRef.current += 1;
-      autoAnalysisTokenRef.current += 1;
+      docLoadTokenRef.current += 1;
       imageRedactionTokenRef.current += 1;
       docTokensRef.current.clear();
       destroySessionPdfDocs({
@@ -3396,7 +3382,7 @@ export default function App() {
           return null;
         });
         setRedactedImageIdsByPage(new Map());
-        if (hasNativeTextEditsRef.current || textlessPdfDocRef.current) {
+        if (needsTextlessDocRef.current || textlessPdfDocRef.current) {
           void loadTextlessPdfDocument(originalBytes).then((tlDoc) => {
             if (cancelled || textlessLoadTokenRef.current !== tlToken) {
               void tlDoc?.loadingTask?.destroy?.();
@@ -3451,7 +3437,7 @@ export default function App() {
             return redactedDoc;
           });
 
-          if (hasNativeTextEditsRef.current || textlessPdfDocRef.current) {
+          if (needsTextlessDocRef.current || textlessPdfDocRef.current) {
             const tlDoc = await loadTextlessPdfDocument(originalBytes, zonesByPage);
             if (cancelled || textlessLoadTokenRef.current !== tlToken) {
               void tlDoc?.loadingTask?.destroy?.();
@@ -3746,9 +3732,13 @@ export default function App() {
       const entry = allSessionPdfEntries.find((item) => item.id === targetId);
       if (!entry) return;
 
-      if (activeService === 'edit') {
+      if (activeService === 'edit' || activeService === 'templates') {
         if (entry.source === 'editor') {
-          handleSelectDocument(entry.id);
+          if (entry.id === activeDocIdRef.current) {
+            handleSwitchServiceDirectly('edit');
+          } else {
+            handleSelectDocument(entry.id);
+          }
         } else if (entry.suiteFile) {
           await handlePassFileToService('edit', entry.suiteFile);
         }
@@ -4331,6 +4321,11 @@ export default function App() {
     async (target: SuiteServiceId) => {
       if (target === activeService) return;
 
+      if (target === 'templates') {
+        handleSwitchServiceDirectly('templates');
+        return;
+      }
+
       if (activeService === 'edit' && pdfDoc && originalBytes && target !== 'edit') {
         await handlePassFromEditorToService(target);
         return;
@@ -4521,7 +4516,8 @@ export default function App() {
   );
 
   const doesServiceHoldStaleEditorDoc = useCallback(
-    (targetService: ToolServiceId): boolean => {
+    (targetService: SuiteServiceId): boolean => {
+      if (targetService === 'edit' || targetService === 'templates') return false;
       if (!pdfDocRef.current || !originalBytesRef.current || !activeDocIdRef.current) return false;
       const hasEdits = hasEditorDocumentChanges(
         pagesRef.current,
@@ -4561,7 +4557,7 @@ export default function App() {
   const handleSelectServiceFromHome = useCallback(
     (service: SuiteServiceId) => {
       setServiceHistory([]);
-      if (service !== 'edit' && doesServiceHoldStaleEditorDoc(service)) {
+      if (service !== 'edit' && service !== 'templates' && doesServiceHoldStaleEditorDoc(service)) {
         void handlePassFromEditorToService(service, { recordHistory: false });
         return;
       }
@@ -4578,18 +4574,21 @@ export default function App() {
 
     const s = suiteStateRef.current;
     const isTargetEmpty =
-      target === 'edit'
-        ? !pdfDocRef.current || !originalBytesRef.current
-        : target === 'merge'
-          ? s.merge.queue.length === 0 && !s.merge.result
-          : target === 'compress'
-            ? !s.compress.file && !s.compress.result
-            : target === 'convert'
-              ? s.convert.files.length === 0 && !s.convert.result
-              : !s.security.file && !s.security.result;
+      target === 'templates'
+        ? false
+        : target === 'edit'
+          ? !pdfDocRef.current || !originalBytesRef.current
+          : target === 'merge'
+            ? s.merge.queue.length === 0 && !s.merge.result
+            : target === 'compress'
+              ? !s.compress.file && !s.compress.result
+              : target === 'convert'
+                ? s.convert.files.length === 0 && !s.convert.result
+                : !s.security.file && !s.security.result;
 
     if (
       target !== 'edit' &&
+      target !== 'templates' &&
       (isTargetEmpty || doesServiceHoldStaleEditorDoc(target)) &&
       activeServiceRef.current === 'edit' &&
       pdfDocRef.current &&
@@ -4599,7 +4598,7 @@ export default function App() {
       return;
     }
 
-    if (isTargetEmpty) {
+    if (isTargetEmpty && target !== 'templates') {
       const currentFile = getCurrentServicePdfFile();
       if (currentFile) {
         void handlePassFileToService(target, currentFile, { recordHistory: false });
@@ -4666,14 +4665,11 @@ export default function App() {
       }
     });
   }, [computeFitZoom]);
-  const handleRunOcrActivePage = useCallback(
-    () => handleRunOcrOnPage(activePageIndexRef.current),
-    [handleRunOcrOnPage]
-  );
-  const handleSegmentImagesActivePage = useCallback(
-    () => handleSegmentImagesOnPage(activePageIndexRef.current),
-    [handleSegmentImagesOnPage]
-  );
+  const handleRunOcrAndImagesActivePage = useCallback(async () => {
+    const idx = activePageIndexRef.current;
+    await handleRunOcrOnPage(idx);
+    await handleSegmentImagesOnPage(idx);
+  }, [handleRunOcrOnPage, handleSegmentImagesOnPage]);
   const handleResumeEditorFromHome = useCallback(
     () => handleSelectServiceFromHome('edit'),
     [handleSelectServiceFromHome]
@@ -4864,6 +4860,7 @@ export default function App() {
               currentService={activeService}
               variant="header"
               showDirectEditButton={false}
+              includeTemplates
               align="left"
               label="PASSA A"
               menuHeading={hasHeaderHandoffPdf ? 'Passa documento a...' : 'Vai a servizio'}
@@ -4927,7 +4924,22 @@ export default function App() {
         />
       )}
 
-      {activeService !== 'home' && activeService !== 'edit' && (
+      {activeService === 'templates' && (
+        <div
+          key="templates"
+          className="animate-service-stage-enter flex min-h-0 flex-1 flex-col overflow-hidden"
+        >
+          <TemplatesWorkspace
+            previousService={previousService}
+            onBackToPreviousService={handleNavigateBackService}
+            onBackHome={handleReturnToHome}
+            onOpenTemplateInEditor={handleOpenTemplateInEditor}
+            isOpeningEditor={isLoading}
+          />
+        </div>
+      )}
+
+      {activeService !== 'home' && activeService !== 'edit' && activeService !== 'templates' && (
         <div
           key={activeService}
           className="animate-service-stage-enter flex min-h-0 flex-1 flex-col overflow-hidden"
@@ -5100,20 +5112,6 @@ export default function App() {
                 </div>
               )}
 
-              {autoAnalysisStatus && !isPassingFromEditor && (
-                <div className="pointer-events-none absolute inset-x-0 bottom-16 z-30 flex justify-center px-3">
-                  <div className="inline-flex items-center gap-2 rounded-full border border-blue-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-800 shadow-lg dark:border-blue-800 dark:bg-slate-900 dark:text-slate-100">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600 dark:text-blue-400" />
-                    <span>
-                      {autoAnalysisStatus.label}
-                      {autoAnalysisStatus.total > 0 && autoAnalysisStatus.current > 0
-                        ? ` (${autoAnalysisStatus.current}/${autoAnalysisStatus.total})`
-                        : '...'}
-                    </span>
-                  </div>
-                </div>
-              )}
-
               <ZoomFloatingDock
                 zoomPercent={Math.round(zoom * 100)}
                 activePageIndex={activePageIndex}
@@ -5125,8 +5123,7 @@ export default function App() {
                 onZoomIn={handleZoomInClick}
                 onFitZoom={handleFitZoomClick}
                 onResetZoom100={handleResetZoom100Click}
-                onRunOcr={handleRunOcrActivePage}
-                onSegmentImages={handleSegmentImagesActivePage}
+                onRunOcrAndImages={handleRunOcrAndImagesActivePage}
                 onOpenTutorial={handleOpenEditTutorial}
               />
             </div>

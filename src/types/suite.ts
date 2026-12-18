@@ -6,11 +6,12 @@ import type {
   PdfQueueItem,
 } from '../utils/suiteTools';
 
-export type SuiteServiceId = 'edit' | 'merge' | 'compress' | 'convert' | 'security';
-export type ToolServiceId = Exclude<SuiteServiceId, 'edit'>;
+export type SuiteServiceId = 'edit' | 'templates' | 'merge' | 'compress' | 'convert' | 'security';
+export type ToolServiceId = Exclude<SuiteServiceId, 'edit' | 'templates'>;
 
 export const SERVICE_LABELS: Record<SuiteServiceId, string> = {
   edit: 'Edita.PDF',
+  templates: 'Modelli.PDF',
   merge: 'Unisci.PDF',
   compress: 'Comprimi.PDF',
   convert: 'Converti.PDF',

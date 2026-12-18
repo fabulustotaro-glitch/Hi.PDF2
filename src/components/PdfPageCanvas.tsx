@@ -27,7 +27,7 @@ import {
 import { computeSafePreviewScale, isRenderingCancelledError } from '../utils/pdfjsConfig';
 import {
   ensureReadableTextColor,
-  getBlockOrientationMeta,
+  getEffectiveBlockOrientation,
   isBlockInvisibleRenderingMode,
   sampleBackgroundColorFromCanvas,
   sampleTextAndBackgroundColors,
@@ -502,7 +502,7 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
           const orig = img.originalRect ?? img;
           const ox = Math.max(0, Math.min(b.x + b.width, orig.x + orig.width) - Math.max(b.x, orig.x));
           const oy = Math.max(0, Math.min(b.y + b.height, orig.y + orig.height) - Math.max(b.y, orig.y));
-          return (ox * oy) / bArea >= 0.45;
+          return (ox * oy) / bArea >= 0.32;
         });
         if (insideEditedImg) {
           hidden.add(b.id);
@@ -784,6 +784,11 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
     };
   }, [isNearViewport, pageModel.blocks, renderVersion, needsFontRepaint]);
 
+  const hasImageEdits = useMemo(
+    () => Boolean(pageModel.images?.some((img) => img.isModified || img.isDeleted)),
+    [pageModel.images]
+  );
+
   const needsTextlessBg = useMemo(
     () =>
       pageModel.blocks.some(
@@ -793,14 +798,15 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
       ) ||
       Boolean(
         pageModel.hasNativeText &&
-          pageModel.images?.some((img) => !img.isDeleted && !img.pdfObjId)
+          pageModel.images?.some(
+            (img) =>
+              !img.isDeleted &&
+              (!img.pdfObjId ||
+                ((hasImageEdits || selectedImageIds.length > 0) &&
+                  (img.kind === 'mask' || img.isSegmentedSubImage)))
+          )
       ),
-    [pageModel.blocks, pageModel.hasNativeText, pageModel.images]
-  );
-
-  const hasImageEdits = useMemo(
-    () => Boolean(pageModel.images?.some((img) => img.isModified || img.isDeleted)),
-    [pageModel.images]
+    [pageModel.blocks, pageModel.hasNativeText, pageModel.images, hasImageEdits, selectedImageIds.length]
   );
 
   const hasAnyPageOverlay = hasModifiedOrAddedBlocks || hasImageEdits;
@@ -1962,21 +1968,23 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
 
             const isVisualModified = !block.isDeleted && (block.isModified || block.source === 'added');
             const needsMetrics = isEditing || isVisualModified;
-            const orientMeta = needsMetrics ? getBlockOrientationMeta(block.id) : undefined;
+            const orientMeta = needsMetrics ? getEffectiveBlockOrientation(block) : undefined;
             const isVerticalOriented = Boolean(orientMeta && Math.abs(orientMeta.uy) > 0.55);
             const ux = orientMeta?.ux ?? 1;
             const uy = orientMeta?.uy ?? 0;
+            const calSpanW = block.maskRect.width > 4 ? block.maskRect.width : block.width;
+            const calSpanH = block.maskRect.height > 4 ? block.maskRect.height : block.height;
             const orientedSpanPt =
               isEditing && orientMeta
-                ? Math.hypot(block.width * ux, block.height * uy)
-                : block.width;
+                ? Math.hypot(calSpanW * ux, calSpanH * uy)
+                : calSpanW;
             const visualBounds =
-              !isEditing && isVisualModified && !isVerticalOriented
-                ? measureBlockVisualBounds(block)
+              !isEditing && isVisualModified
+                ? measureBlockVisualBounds(block, orientMeta)
                 : null;
             const editingBounds =
-              isEditing && !isVerticalOriented
-                ? measureBlockVisualBounds(block)
+              isEditing
+                ? measureBlockVisualBounds(block, orientMeta)
                 : null;
             const cssFont = isEditing ? resolveBlockCssFont(block) : null;
             const textareaLineHeight = 1.18;
@@ -2153,8 +2161,8 @@ export const PdfPageCanvas: React.FC<PdfPageCanvasProps> = React.memo(({
                   ? {
                       left: `${block.x * zoom}px`,
                       top: `${block.y * zoom}px`,
-                      minWidth: `${Math.max(4, block.width * zoom)}px`,
-                      minHeight: `${Math.max(4, block.height * zoom)}px`,
+                      minWidth: `${Math.max(4, (editingBounds?.width ?? block.width) * zoom)}px`,
+                      minHeight: `${Math.max(4, (editingBounds?.height ?? block.height) * zoom)}px`,
                     }
                   : {
                       left: `${block.x * zoom}px`,

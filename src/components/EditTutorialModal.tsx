@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Check, Image as ImageIcon, MousePointer2, ScanText, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, MousePointer2, ScanText, X } from 'lucide-react';
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
@@ -30,7 +30,7 @@ interface EditTutorialModalProps {
   onClose: (dontShowAgain: boolean) => void;
 }
 
-type TutorialTargetKey = 'edit-tools' | 'ocr-button' | 'images-button';
+type TutorialTargetKey = 'edit-tools' | 'ocr-button';
 type PreferredPlacement = 'bottom' | 'top';
 
 interface TutorialStepSpec {
@@ -62,21 +62,10 @@ const TUTORIAL_STEPS: TutorialStepSpec[] = [
     targetKey: 'ocr-button',
     preferredSide: 'top',
     accent: 'emerald',
-    title: 'Pulsante OCR',
+    title: 'Pulsante OCR/IMAGE',
     description:
-      'Premi qui su pagine scansionate, foto o planimetrie per riconoscere testi, numeri e sigle tecniche trasformandoli in blocchi modificabili.',
+      'Premi qui quando vuoi riconoscere i testi con l’OCR e separare loghi, foto o grafici sulla pagina attiva in un unico passaggio.',
     Icon: ScanText,
-  },
-  {
-    id: 'images-button',
-    num: '03',
-    targetKey: 'images-button',
-    preferredSide: 'top',
-    accent: 'emerald',
-    title: 'Pulsante IMMAGINI',
-    description:
-      'Premi qui per separare loghi, foto e grafici dal testo. Le immagini restano sotto al testo così puoi modificare o cancellare le scritte senza rovinarle.',
-    Icon: ImageIcon,
   },
 ];
 

@@ -1,7 +1,7 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import type { FontFamilyKind, PdfImageRegion, PdfPageModel, TextBlock } from '../types/pdf';
+import type { FontFamilyKind, PdfImageRegion, PdfPageModel, TextBlock, TextBlockOrientation } from '../types/pdf';
 import {
   normalizePdfFontName,
   registerDocumentPdfFontFamily,
@@ -36,20 +36,37 @@ const blockOrientationMetaMap = new Map<
   string,
   { ux: number; uy: number; dxFromBoxX: number; dyFromBoxY: number }
 >();
+export type DeferredVectorPathCmd =
+  | { op: 'M' | 'L'; x: number; y: number }
+  | { op: 'C'; cp1x: number; cp1y: number; cp2x: number; cp2y: number; x: number; y: number }
+  | { op: 'Q'; cpx: number; cpy: number; x: number; y: number }
+  | { op: 'Z' };
+
+export interface DeferredVectorSubpathDraw {
+  cmds: DeferredVectorPathCmd[];
+  isFill: boolean;
+  isStroke: boolean;
+  fillColor?: string;
+  strokeColor?: string;
+  strokeWidth?: number;
+}
+
 interface DeferredVectorLineParams {
   rx: number;
   ry: number;
   rw: number;
   rh: number;
-  mode: 'fill' | 'stroke';
+  mode: 'fill' | 'stroke' | 'path';
   color: string;
   strokeWidth?: number;
   segments?: Array<[number, number, number, number]>;
   fillRects?: Array<[number, number, number, number]>;
   dashArray?: number[];
   dashPhase?: number;
+  subpaths?: DeferredVectorSubpathDraw[];
 }
 const deferredVectorLineParamsMap = new Map<string, DeferredVectorLineParams>();
+const imageMaskFillColorMap = new Map<string, string>();
 
 export function clearPdfStreamLayerMetadata(): void {
   blockStreamOpIndexMap.clear();
@@ -57,6 +74,11 @@ export function clearPdfStreamLayerMetadata(): void {
   invisibleTrBlockIds.clear();
   blockOrientationMetaMap.clear();
   deferredVectorLineParamsMap.clear();
+  imageMaskFillColorMap.clear();
+}
+
+export function getImageMaskFillColor(imageId: string): string | undefined {
+  return imageMaskFillColorMap.get(imageId);
 }
 
 export function renderDeferredVectorLineDataUrl(imageId: string): {
@@ -72,15 +94,21 @@ export function renderDeferredVectorLineDataUrl(imageId: string): {
 
 export function getBlockOrientationMeta(
   blockId: string
-): { ux: number; uy: number; dxFromBoxX: number; dyFromBoxY: number } | undefined {
+): TextBlockOrientation | undefined {
   return blockOrientationMetaMap.get(blockId);
+}
+
+export function getEffectiveBlockOrientation(
+  block: Pick<TextBlock, 'id' | 'orientation'>
+): TextBlockOrientation | undefined {
+  return block.orientation ?? blockOrientationMetaMap.get(block.id);
 }
 
 export function registerBlockOrientationMeta(
   blockId: string,
-  meta: { ux: number; uy: number; dxFromBoxX: number; dyFromBoxY: number }
+  meta: TextBlockOrientation
 ): void {
-  blockOrientationMetaMap.set(blockId, meta);
+  blockOrientationMetaMap.set(blockId, { ...meta });
 }
 
 export function rotateBlockOrientationMeta90CW(
@@ -97,6 +125,78 @@ export function rotateBlockOrientationMeta90CW(
     dxFromBoxX: oldBoxHeight - cur.dyFromBoxY,
     dyFromBoxY: cur.dxFromBoxX,
   });
+}
+
+export function rotateBlockOrientation90CWOnBlock(
+  block: Pick<TextBlock, 'id' | 'y' | 'baselineY' | 'fontSize' | 'exactFontSize' | 'orientation'>,
+  oldBoxHeight: number
+): TextBlockOrientation {
+  const effFont = block.exactFontSize ?? block.fontSize;
+  const fallbackDy =
+    typeof block.baselineY === 'number' && Number.isFinite(block.baselineY)
+      ? Math.max(0, Math.min(oldBoxHeight, block.baselineY - block.y))
+      : Math.min(oldBoxHeight, effFont * 0.82);
+  const cur = getEffectiveBlockOrientation(block) ?? {
+    ux: 1,
+    uy: 0,
+    dxFromBoxX: 0,
+    dyFromBoxY: fallbackDy,
+  };
+  const nextUx = Number((-cur.uy).toFixed(4));
+  const nextUy = Number(cur.ux.toFixed(4));
+  const rotated: TextBlockOrientation = {
+    ux: Math.abs(nextUx) < 1e-4 ? 0 : nextUx,
+    uy: Math.abs(nextUy) < 1e-4 ? 0 : nextUy,
+    dxFromBoxX: Number((oldBoxHeight - cur.dyFromBoxY).toFixed(3)),
+    dyFromBoxY: Number(cur.dxFromBoxX.toFixed(3)),
+  };
+  blockOrientationMetaMap.set(block.id, rotated);
+  return rotated;
+}
+
+export function rescaleBlockOrientationForBounds(
+  prevBlock: TextBlock,
+  newWidth: number,
+  newHeight: number,
+  newFontSize: number
+): TextBlockOrientation | undefined {
+  const orient = getEffectiveBlockOrientation(prevBlock);
+  if (!orient) return undefined;
+  const oldW = Math.max(0.5, prevBlock.width);
+  const oldH = Math.max(0.5, prevBlock.height);
+  const oldFont = Math.max(0.5, prevBlock.exactFontSize ?? prevBlock.fontSize);
+  const sizeRatio = newFontSize > 0.5 ? newFontSize / oldFont : 1;
+
+  let nextDx: number;
+  if (orient.ux < -0.1) {
+    const fromRight = Math.max(0, oldW - orient.dxFromBoxX);
+    nextDx = Math.max(0, newWidth - fromRight * sizeRatio);
+  } else if (Math.abs(orient.ux) <= 0.1 && orient.uy > 0.1) {
+    const fromRight = Math.max(0, oldW - orient.dxFromBoxX);
+    nextDx = Math.max(0, newWidth - fromRight * sizeRatio);
+  } else {
+    nextDx = Math.min(newWidth, Math.max(0, orient.dxFromBoxX * sizeRatio));
+  }
+
+  let nextDy: number;
+  if (orient.uy < -0.1) {
+    const fromBottom = Math.max(0, oldH - orient.dyFromBoxY);
+    nextDy = Math.max(0, newHeight - fromBottom * sizeRatio);
+  } else if (Math.abs(orient.uy) <= 0.1 && orient.ux < -0.1) {
+    const fromBottom = Math.max(0, oldH - orient.dyFromBoxY);
+    nextDy = Math.max(0, newHeight - fromBottom * sizeRatio);
+  } else {
+    nextDy = Math.min(newHeight, Math.max(0, orient.dyFromBoxY * sizeRatio));
+  }
+
+  const updated: TextBlockOrientation = {
+    ux: orient.ux,
+    uy: orient.uy,
+    dxFromBoxX: Number(nextDx.toFixed(3)),
+    dyFromBoxY: Number(nextDy.toFixed(3)),
+  };
+  blockOrientationMetaMap.set(prevBlock.id, updated);
+  return updated;
 }
 
 export function isBlockInvisibleRenderingMode(blockId: string): boolean {
@@ -431,8 +531,11 @@ interface VectorSeparators {
 interface TextOpRecord {
   vx: number;
   vy: number;
+  ux: number;
+  uy: number;
   opIndex: number;
   trMode: number;
+  isInvisible: boolean;
 }
 
 function isNearWhiteCssColor(val: unknown): boolean {
@@ -589,8 +692,10 @@ function extractVectorSeparatorsAndTextOrder(
 
   let ctm: number[] = [1, 0, 0, 1, 0, 0];
   let trMode = 0;
-  let strokeTransparent = false;
-  let fillTransparent = false;
+  let strokeColorTransparent = false;
+  let fillColorTransparent = false;
+  let strokeAlphaTransparent = false;
+  let fillAlphaTransparent = false;
   let fillIsNearWhite = false;
   let textMatrix: number[] = [1, 0, 0, 1, 0, 0];
   let textX = 0;
@@ -602,10 +707,15 @@ function extractVectorSeparatorsAndTextOrder(
   const stateStack: Array<{
     ctm: number[];
     trMode: number;
-    strokeTransparent: boolean;
-    fillTransparent: boolean;
+    strokeColorTransparent: boolean;
+    fillColorTransparent: boolean;
+    strokeAlphaTransparent: boolean;
+    fillAlphaTransparent: boolean;
     fillIsNearWhite: boolean;
   }> = [];
+
+  const isMatrixLike6 = (val: unknown): val is ArrayLike<number> =>
+    Boolean(val && typeof val === 'object' && typeof (val as ArrayLike<number>).length === 'number' && (val as ArrayLike<number>).length >= 6);
 
   const pushSubpathBox = (
     minVx: number,
@@ -651,11 +761,23 @@ function extractVectorSeparatorsAndTextOrder(
 
   const recordTextOrigin = (opIndex: number) => {
     const combinedTm = pdfjsLib.Util.transform(ctm, textMatrix);
-    const ux = combinedTm[4] + combinedTm[0] * textX + combinedTm[2] * textY;
-    const uy = combinedTm[5] + combinedTm[1] * textX + combinedTm[3] * textY;
-    const vx = viewport.transform[0] * ux + viewport.transform[2] * uy + viewport.transform[4];
-    const vy = viewport.transform[1] * ux + viewport.transform[3] * uy + viewport.transform[5];
-    textOps.push({ vx, vy, opIndex, trMode });
+    const uxUser = combinedTm[4] + combinedTm[0] * textX + combinedTm[2] * textY;
+    const uyUser = combinedTm[5] + combinedTm[1] * textX + combinedTm[3] * textY;
+    const vx = viewport.transform[0] * uxUser + viewport.transform[2] * uyUser + viewport.transform[4];
+    const vy = viewport.transform[1] * uxUser + viewport.transform[3] * uyUser + viewport.transform[5];
+    const dirTransform = pdfjsLib.Util.transform(viewport.transform, combinedTm);
+    const dirMag = Math.hypot(dirTransform[0], dirTransform[1]) || 1;
+    const ux = dirTransform[0] / dirMag;
+    const uy = dirTransform[1] / dirMag;
+    const isInvisible =
+      trMode === 3 ||
+      trMode === 7 ||
+      (trMode === 0 && (fillColorTransparent || fillAlphaTransparent)) ||
+      (trMode === 1 && (strokeColorTransparent || strokeAlphaTransparent)) ||
+      (trMode === 2 &&
+        (fillColorTransparent || fillAlphaTransparent) &&
+        (strokeColorTransparent || strokeAlphaTransparent));
+    textOps.push({ vx, vy, ux, uy, opIndex, trMode, isInvisible });
   };
 
   for (let i = 0; i < opList.fnArray.length; i++) {
@@ -666,8 +788,10 @@ function extractVectorSeparatorsAndTextOrder(
       stateStack.push({
         ctm: [...ctm],
         trMode,
-        strokeTransparent,
-        fillTransparent,
+        strokeColorTransparent,
+        fillColorTransparent,
+        strokeAlphaTransparent,
+        fillAlphaTransparent,
         fillIsNearWhite,
       });
     } else if (fn === OPS.restore) {
@@ -675,40 +799,46 @@ function extractVectorSeparatorsAndTextOrder(
       if (prev) {
         ctm = prev.ctm;
         trMode = prev.trMode;
-        strokeTransparent = prev.strokeTransparent;
-        fillTransparent = prev.fillTransparent;
+        strokeColorTransparent = prev.strokeColorTransparent;
+        fillColorTransparent = prev.fillColorTransparent;
+        strokeAlphaTransparent = prev.strokeAlphaTransparent;
+        fillAlphaTransparent = prev.fillAlphaTransparent;
         fillIsNearWhite = prev.fillIsNearWhite;
       } else {
         ctm = [1, 0, 0, 1, 0, 0];
       }
-    } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
-      ctm = pdfjsLib.Util.transform(ctm, args as number[]);
+    } else if (fn === OPS.transform && isMatrixLike6(args)) {
+      ctm = pdfjsLib.Util.transform(ctm, Array.from(args).slice(0, 6));
     } else if (fn === OPS.paintFormXObjectBegin) {
       stateStack.push({
         ctm: [...ctm],
         trMode,
-        strokeTransparent,
-        fillTransparent,
+        strokeColorTransparent,
+        fillColorTransparent,
+        strokeAlphaTransparent,
+        fillAlphaTransparent,
         fillIsNearWhite,
       });
-      if (Array.isArray(args?.[0]) && args[0].length >= 6) {
-        ctm = pdfjsLib.Util.transform(ctm, args[0] as number[]);
+      if (isMatrixLike6(args?.[0])) {
+        ctm = pdfjsLib.Util.transform(ctm, Array.from(args[0]).slice(0, 6));
       }
     } else if (fn === OPS.paintFormXObjectEnd) {
       const prev = stateStack.pop();
       if (prev) {
         ctm = prev.ctm;
         trMode = prev.trMode;
-        strokeTransparent = prev.strokeTransparent;
-        fillTransparent = prev.fillTransparent;
+        strokeColorTransparent = prev.strokeColorTransparent;
+        fillColorTransparent = prev.fillColorTransparent;
+        strokeAlphaTransparent = prev.strokeAlphaTransparent;
+        fillAlphaTransparent = prev.fillAlphaTransparent;
         fillIsNearWhite = prev.fillIsNearWhite;
       } else {
         ctm = [1, 0, 0, 1, 0, 0];
       }
     } else if (fn === OPS.setStrokeTransparent) {
-      strokeTransparent = true;
+      strokeColorTransparent = true;
     } else if (fn === OPS.setFillTransparent) {
-      fillTransparent = true;
+      fillColorTransparent = true;
     } else if (
       fn === OPS.setStrokeRGBColor ||
       fn === OPS.setStrokeGray ||
@@ -716,7 +846,7 @@ function extractVectorSeparatorsAndTextOrder(
       fn === OPS.setStrokeColor ||
       fn === OPS.setStrokeColorN
     ) {
-      strokeTransparent = false;
+      strokeColorTransparent = false;
     } else if (
       fn === OPS.setFillRGBColor ||
       fn === OPS.setFillGray ||
@@ -724,8 +854,18 @@ function extractVectorSeparatorsAndTextOrder(
       fn === OPS.setFillColor ||
       fn === OPS.setFillColorN
     ) {
-      fillTransparent = false;
+      fillColorTransparent = false;
       fillIsNearWhite = fn === OPS.setFillRGBColor && isNearWhiteCssColor(args?.[0]);
+    } else if (fn === OPS.setGState && Array.isArray(args?.[0])) {
+      for (const entry of args[0] as unknown[]) {
+        if (!Array.isArray(entry) || entry.length < 2) continue;
+        const [key, val] = entry;
+        if (key === 'CA' && typeof val === 'number') {
+          strokeAlphaTransparent = val <= 0.01;
+        } else if (key === 'ca' && typeof val === 'number') {
+          fillAlphaTransparent = val <= 0.01;
+        }
+      }
     } else if (fn === OPS.setTextRenderingMode) {
       trMode = typeof args?.[0] === 'number' ? Math.round(args[0]) : 0;
     } else if (fn === OPS.beginText) {
@@ -736,18 +876,18 @@ function extractVectorSeparatorsAndTextOrder(
       textLineY = 0;
     } else if (fn === OPS.setLeading) {
       leading = typeof args?.[0] === 'number' ? args[0] : leading;
-    } else if (fn === OPS.setTextMatrix && Array.isArray(args?.[0]) && args[0].length >= 6) {
-      textMatrix = [...(args[0] as number[])];
+    } else if (fn === OPS.setTextMatrix && isMatrixLike6(args?.[0])) {
+      textMatrix = Array.from(args[0]).slice(0, 6);
       textX = 0;
       textY = 0;
       textLineX = 0;
       textLineY = 0;
-    } else if (fn === OPS.moveText && Array.isArray(args) && args.length >= 2) {
+    } else if (fn === OPS.moveText && args && args.length >= 2) {
       textLineX += Number(args[0]) || 0;
       textLineY += Number(args[1]) || 0;
       textX = textLineX;
       textY = textLineY;
-    } else if (fn === OPS.setLeadingMoveText && Array.isArray(args) && args.length >= 2) {
+    } else if (fn === OPS.setLeadingMoveText && args && args.length >= 2) {
       const lx = Number(args[0]) || 0;
       const ly = Number(args[1]) || 0;
       leading = -ly;
@@ -756,7 +896,6 @@ function extractVectorSeparatorsAndTextOrder(
       textX = textLineX;
       textY = textLineY;
     } else if (fn === OPS.nextLine) {
-      textLineX = 0;
       textLineY -= leading;
       textX = textLineX;
       textY = textLineY;
@@ -767,7 +906,6 @@ function extractVectorSeparatorsAndTextOrder(
       fn === OPS.nextLineSetSpacingShowText
     ) {
       if (fn === OPS.nextLineShowText || fn === OPS.nextLineSetSpacingShowText) {
-        textLineX = 0;
         textLineY -= leading;
         textX = textLineX;
         textY = textLineY;
@@ -775,8 +913,8 @@ function extractVectorSeparatorsAndTextOrder(
       recordTextOrigin(i);
     } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
       const paintOp = typeof args[0] === 'number' ? args[0] : -1;
-      const isStroke = STROKE_OPS.has(paintOp) && !strokeTransparent;
-      const isFill = FILL_OPS.has(paintOp) && !fillTransparent;
+      const isStroke = STROKE_OPS.has(paintOp) && !strokeColorTransparent && !strokeAlphaTransparent;
+      const isFill = FILL_OPS.has(paintOp) && !fillColorTransparent && !fillAlphaTransparent;
       if (!isStroke && !isFill) continue;
 
       const dataContainer = args[1] as unknown[];
@@ -939,19 +1077,11 @@ function parsePdfColorToHex(fn: number, args: unknown[] | undefined, OPS: typeof
   return null;
 }
 
-function renderVectorLineDataUrl(params: {
-  rx: number;
-  ry: number;
-  rw: number;
-  rh: number;
-  mode: 'fill' | 'stroke';
-  color: string;
-  strokeWidth?: number;
-  segments?: Array<[number, number, number, number]>;
-  fillRects?: Array<[number, number, number, number]>;
-  dashArray?: number[];
-  dashPhase?: number;
-}): { imageDataUrl?: string; pixelWidth: number; pixelHeight: number } {
+function renderVectorLineDataUrl(params: DeferredVectorLineParams): {
+  imageDataUrl?: string;
+  pixelWidth: number;
+  pixelHeight: number;
+} {
   if (typeof document === 'undefined' || params.rw <= 0 || params.rh <= 0) {
     return { pixelWidth: 0, pixelHeight: 0 };
   }
@@ -959,6 +1089,7 @@ function renderVectorLineDataUrl(params: {
   const shortSide = Math.min(params.rw, params.rh);
   const longScale = Math.min(4, Math.max(2, Math.floor(1800 / Math.max(1, longSide))));
   const isAxisAlignedThin =
+    params.mode !== 'path' &&
     shortSide <= 12 &&
     longSide >= shortSide * 2.5 &&
     (!params.segments ||
@@ -986,7 +1117,47 @@ function renderVectorLineDataUrl(params: {
 
   try {
     ctx.clearRect(0, 0, outW, outH);
-    if (params.mode === 'fill') {
+    if (params.mode === 'path' && params.subpaths && params.subpaths.length > 0) {
+      for (const sp of params.subpaths) {
+        ctx.beginPath();
+        for (const cmd of sp.cmds) {
+          if (cmd.op === 'M') {
+            ctx.moveTo((cmd.x - params.rx) * scaleX, (cmd.y - params.ry) * scaleY);
+          } else if (cmd.op === 'L') {
+            ctx.lineTo((cmd.x - params.rx) * scaleX, (cmd.y - params.ry) * scaleY);
+          } else if (cmd.op === 'C') {
+            ctx.bezierCurveTo(
+              (cmd.cp1x - params.rx) * scaleX,
+              (cmd.cp1y - params.ry) * scaleY,
+              (cmd.cp2x - params.rx) * scaleX,
+              (cmd.cp2y - params.ry) * scaleY,
+              (cmd.x - params.rx) * scaleX,
+              (cmd.y - params.ry) * scaleY
+            );
+          } else if (cmd.op === 'Q') {
+            ctx.quadraticCurveTo(
+              (cmd.cpx - params.rx) * scaleX,
+              (cmd.cpy - params.ry) * scaleY,
+              (cmd.x - params.rx) * scaleX,
+              (cmd.y - params.ry) * scaleY
+            );
+          } else if (cmd.op === 'Z') {
+            ctx.closePath();
+          }
+        }
+        if (sp.isFill) {
+          ctx.fillStyle = sp.fillColor || params.color || '#0f172a';
+          ctx.fill();
+        }
+        if (sp.isStroke) {
+          ctx.strokeStyle = sp.strokeColor || params.color || '#0f172a';
+          ctx.lineWidth = Math.max(0.8, (sp.strokeWidth ?? params.strokeWidth ?? 1) * longScale);
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.stroke();
+        }
+      }
+    } else if (params.mode === 'fill') {
       ctx.fillStyle = params.color || '#0f172a';
       if (params.fillRects && params.fillRects.length > 0) {
         for (const [fx, fy, fw, fh] of params.fillRects) {
@@ -1074,18 +1245,25 @@ function extractImageRegionsFromOperatorList(
   let ctm: number[] = [1, 0, 0, 1, 0, 0];
   let strokeColor = '#0f172a';
   let fillColor = '#0f172a';
-  let strokeTransparent = false;
-  let fillTransparent = false;
+  let strokeColorTransparent = false;
+  let fillColorTransparent = false;
+  let strokeAlphaTransparent = false;
+  let fillAlphaTransparent = false;
   let lineWidth = 1;
   let dashArray: number[] = [];
   let dashPhase = 0;
+
+  const isMatrixLike6 = (val: unknown): val is ArrayLike<number> =>
+    Boolean(val && typeof val === 'object' && typeof (val as ArrayLike<number>).length === 'number' && (val as ArrayLike<number>).length >= 6);
 
   const stack: Array<{
     ctm: number[];
     strokeColor: string;
     fillColor: string;
-    strokeTransparent: boolean;
-    fillTransparent: boolean;
+    strokeColorTransparent: boolean;
+    fillColorTransparent: boolean;
+    strokeAlphaTransparent: boolean;
+    fillAlphaTransparent: boolean;
     lineWidth: number;
     dashArray: number[];
     dashPhase: number;
@@ -1126,8 +1304,19 @@ function extractImageRegionsFromOperatorList(
     color: string;
     strokeWidth: number;
   }
+  interface VectorGraphicPart {
+    rx: number;
+    ry: number;
+    rw: number;
+    rh: number;
+    opIndex: number;
+    pdfUserRect: { minX: number; minY: number; maxX: number; maxY: number };
+    subpath: DeferredVectorSubpathDraw;
+    hasCurve: boolean;
+  }
   const vectorLineCandidates: VectorLineCandidate[] = [];
   const dashPartBuffer: VectorDashPart[] = [];
+  const vectorGraphicParts: VectorGraphicPart[] = [];
   const glyphStrokeNoisePoints: Array<{ x: number; y: number }> = [];
 
   const pushTransformedUnitSquare = (
@@ -1135,7 +1324,12 @@ function extractImageRegionsFromOperatorList(
     kind: PdfImageRegion['kind'],
     pixelWidth = 0,
     pixelHeight = 0,
-    extra?: { pdfObjId?: string; inlineImageRaw?: unknown; opIndex?: number }
+    extra?: {
+      pdfObjId?: string;
+      inlineImageRaw?: unknown;
+      maskFillColor?: string;
+      opIndex?: number;
+    }
   ) => {
     const uPts = [
       [matrixCtm[4], matrixCtm[5]],
@@ -1212,7 +1406,7 @@ function extractImageRegionsFromOperatorList(
 
       let imageDataUrl: string | undefined;
       if (extra?.inlineImageRaw) {
-        const rawCanvas = pdfJsImageDataToCanvas(extra.inlineImageRaw);
+        const rawCanvas = pdfJsImageDataToCanvas(extra.inlineImageRaw, extra.maskFillColor);
         if (rawCanvas) {
           imageDataUrl = renderOrientedPdfImageToDataUrl(rawCanvas, transformMatrix, origRect);
           rawCanvas.width = 0;
@@ -1223,6 +1417,9 @@ function extractImageRegionsFromOperatorList(
       const id = generateId('img');
       if (typeof extra?.opIndex === 'number') {
         imageStreamOpIndexMap.set(id, extra.opIndex);
+      }
+      if (extra?.maskFillColor) {
+        imageMaskFillColorMap.set(id, extra.maskFillColor);
       }
 
       rawRegions.push({
@@ -1255,8 +1452,10 @@ function extractImageRegionsFromOperatorList(
         ctm: [...ctm],
         strokeColor,
         fillColor,
-        strokeTransparent,
-        fillTransparent,
+        strokeColorTransparent,
+        fillColorTransparent,
+        strokeAlphaTransparent,
+        fillAlphaTransparent,
         lineWidth,
         dashArray: [...dashArray],
         dashPhase,
@@ -1267,29 +1466,33 @@ function extractImageRegionsFromOperatorList(
         ctm = prev.ctm;
         strokeColor = prev.strokeColor;
         fillColor = prev.fillColor;
-        strokeTransparent = prev.strokeTransparent;
-        fillTransparent = prev.fillTransparent;
+        strokeColorTransparent = prev.strokeColorTransparent;
+        fillColorTransparent = prev.fillColorTransparent;
+        strokeAlphaTransparent = prev.strokeAlphaTransparent;
+        fillAlphaTransparent = prev.fillAlphaTransparent;
         lineWidth = prev.lineWidth;
         dashArray = prev.dashArray;
         dashPhase = prev.dashPhase;
       } else {
         ctm = [1, 0, 0, 1, 0, 0];
       }
-    } else if (fn === OPS.transform && Array.isArray(args) && args.length >= 6) {
-      ctm = pdfjsLib.Util.transform(ctm, args as number[]);
+    } else if (fn === OPS.transform && isMatrixLike6(args)) {
+      ctm = pdfjsLib.Util.transform(ctm, Array.from(args).slice(0, 6));
     } else if (fn === OPS.paintFormXObjectBegin) {
       stack.push({
         ctm: [...ctm],
         strokeColor,
         fillColor,
-        strokeTransparent,
-        fillTransparent,
+        strokeColorTransparent,
+        fillColorTransparent,
+        strokeAlphaTransparent,
+        fillAlphaTransparent,
         lineWidth,
         dashArray: [...dashArray],
         dashPhase,
       });
-      if (Array.isArray(args?.[0]) && args[0].length >= 6) {
-        ctm = pdfjsLib.Util.transform(ctm, args[0] as number[]);
+      if (isMatrixLike6(args?.[0])) {
+        ctm = pdfjsLib.Util.transform(ctm, Array.from(args[0]).slice(0, 6));
       }
     } else if (fn === OPS.paintFormXObjectEnd) {
       const prev = stack.pop();
@@ -1297,8 +1500,10 @@ function extractImageRegionsFromOperatorList(
         ctm = prev.ctm;
         strokeColor = prev.strokeColor;
         fillColor = prev.fillColor;
-        strokeTransparent = prev.strokeTransparent;
-        fillTransparent = prev.fillTransparent;
+        strokeColorTransparent = prev.strokeColorTransparent;
+        fillColorTransparent = prev.fillColorTransparent;
+        strokeAlphaTransparent = prev.strokeAlphaTransparent;
+        fillAlphaTransparent = prev.fillAlphaTransparent;
         lineWidth = prev.lineWidth;
         dashArray = prev.dashArray;
         dashPhase = prev.dashPhase;
@@ -1306,9 +1511,9 @@ function extractImageRegionsFromOperatorList(
         ctm = [1, 0, 0, 1, 0, 0];
       }
     } else if (fn === OPS.setStrokeTransparent) {
-      strokeTransparent = true;
+      strokeColorTransparent = true;
     } else if (fn === OPS.setFillTransparent) {
-      fillTransparent = true;
+      fillColorTransparent = true;
     } else if (
       fn === OPS.setStrokeRGBColor ||
       fn === OPS.setStrokeGray ||
@@ -1316,7 +1521,7 @@ function extractImageRegionsFromOperatorList(
       fn === OPS.setStrokeColor ||
       fn === OPS.setStrokeColorN
     ) {
-      strokeTransparent = false;
+      strokeColorTransparent = false;
       const parsed = parsePdfColorToHex(fn, args, OPS);
       if (parsed) strokeColor = parsed;
     } else if (
@@ -1326,7 +1531,7 @@ function extractImageRegionsFromOperatorList(
       fn === OPS.setFillColor ||
       fn === OPS.setFillColorN
     ) {
-      fillTransparent = false;
+      fillColorTransparent = false;
       const parsed = parsePdfColorToHex(fn, args, OPS);
       if (parsed) fillColor = parsed;
     } else if (fn === OPS.setLineWidth) {
@@ -1351,10 +1556,10 @@ function extractImageRegionsFromOperatorList(
             ? val[0].map(Number).filter((n) => Number.isFinite(n) && n >= 0)
             : [];
           dashPhase = typeof val[1] === 'number' && Number.isFinite(val[1]) ? val[1] : 0;
-        } else if (key === 'CA' && val === 0) {
-          strokeTransparent = true;
-        } else if (key === 'ca' && val === 0) {
-          fillTransparent = true;
+        } else if (key === 'CA' && typeof val === 'number') {
+          strokeAlphaTransparent = val <= 0.01;
+        } else if (key === 'ca' && typeof val === 'number') {
+          fillAlphaTransparent = val <= 0.01;
         }
       }
     } else if (fn === OPS.paintImageXObject) {
@@ -1369,7 +1574,29 @@ function extractImageRegionsFromOperatorList(
         opIndex: i,
       });
     } else if (fn === OPS.paintImageMaskXObject || fn === OPS.paintSolidColorImageMask) {
-      pushTransformedUnitSquare(ctm, 'mask', 0, 0, { opIndex: i });
+      if (!fillColorTransparent && !fillAlphaTransparent) {
+        const rawArg = args?.[0];
+        const objId = typeof rawArg === 'string' ? rawArg : undefined;
+        const maskObj =
+          rawArg && typeof rawArg === 'object'
+            ? ((rawArg as { imgData?: unknown }).imgData ?? rawArg) as {
+                width?: number;
+                height?: number;
+              }
+            : undefined;
+        pushTransformedUnitSquare(
+          ctm,
+          'mask',
+          maskObj?.width ?? 0,
+          maskObj?.height ?? 0,
+          {
+            pdfObjId: objId,
+            inlineImageRaw: maskObj,
+            maskFillColor: fillColor || '#0f172a',
+            opIndex: i,
+          }
+        );
+      }
     } else if (
       (fn === OPS.paintImageXObjectRepeat || fn === OPS.paintImageMaskXObjectRepeat) &&
       Array.isArray(args) &&
@@ -1378,21 +1605,33 @@ function extractImageRegionsFromOperatorList(
       const objId = typeof args?.[0] === 'string' ? args[0] : undefined;
       const scaleX = typeof args[1] === 'number' ? args[1] : 1;
       const scaleY = typeof args[2] === 'number' ? args[2] : 1;
-      const positions = args[3];
+      const positions = args[3] as ArrayLike<number> | null | undefined;
       const kind: PdfImageRegion['kind'] =
         fn === OPS.paintImageMaskXObjectRepeat ? 'mask' : 'xobject';
-      if (Array.isArray(positions)) {
+      if (positions && typeof positions.length === 'number') {
         for (let p = 0; p + 1 < positions.length; p += 2) {
           const px = Number(positions[p]) || 0;
           const py = Number(positions[p + 1]) || 0;
           const tileCtm = pdfjsLib.Util.transform(ctm, [scaleX, 0, 0, scaleY, px, py]);
-          pushTransformedUnitSquare(tileCtm, kind, 0, 0, { pdfObjId: objId, opIndex: i });
+          pushTransformedUnitSquare(tileCtm, kind, 0, 0, {
+            pdfObjId: objId,
+            maskFillColor: kind === 'mask' ? fillColor || '#0f172a' : undefined,
+            opIndex: i,
+          });
         }
       }
     } else if (fn === OPS.constructPath && Array.isArray(args) && args.length >= 2) {
       const paintOp = typeof args[0] === 'number' ? args[0] : -1;
-      const isStroke = STROKE_OPS.has(paintOp) && !strokeTransparent && !isNearWhiteCssColor(strokeColor);
-      const isFill = FILL_OPS.has(paintOp) && !fillTransparent && !isNearWhiteCssColor(fillColor);
+      const isStroke =
+        STROKE_OPS.has(paintOp) &&
+        !strokeColorTransparent &&
+        !strokeAlphaTransparent &&
+        !isNearWhiteCssColor(strokeColor);
+      const isFill =
+        FILL_OPS.has(paintOp) &&
+        !fillColorTransparent &&
+        !fillAlphaTransparent &&
+        !isNearWhiteCssColor(fillColor);
       if (!isStroke && !isFill) continue;
 
       const dataContainer = args[1] as unknown[];
@@ -1412,6 +1651,7 @@ function extractImageRegionsFromOperatorList(
       interface SubpathTrace {
         vPts: Array<[number, number]>;
         uPts: Array<[number, number]>;
+        cmds: DeferredVectorPathCmd[];
         hasCurve: boolean;
         isClosed: boolean;
       }
@@ -1422,47 +1662,68 @@ function extractImageRegionsFromOperatorList(
         paintOp === OPS.closeFillStroke ||
         paintOp === OPS.closeEOFillStroke;
 
-      const pushCoord = (x: number, y: number, sub: SubpathTrace) => {
+      const pushCoord = (x: number, y: number, sub: SubpathTrace): [number, number] => {
         const ux = ctm[0] * x + ctm[2] * y + ctm[4];
         const uy = ctm[1] * x + ctm[3] * y + ctm[5];
         const vx = m[0] * x + m[2] * y + m[4];
         const vy = m[1] * x + m[3] * y + m[5];
         sub.uPts.push([ux, uy]);
         sub.vPts.push([vx, vy]);
+        return [vx, vy];
       };
 
       let k = 0;
       while (k < drawData.length) {
         const dOp = drawData[k++];
         if (dOp === DRAW_MOVE_TO && k + 1 < drawData.length) {
-          curSub = { vPts: [], uPts: [], hasCurve: false, isClosed: false };
+          curSub = { vPts: [], uPts: [], cmds: [], hasCurve: false, isClosed: false };
           subpaths.push(curSub);
-          pushCoord(drawData[k++], drawData[k++], curSub);
+          const [vx, vy] = pushCoord(drawData[k++], drawData[k++], curSub);
+          curSub.cmds.push({ op: 'M', x: vx, y: vy });
         } else if (dOp === DRAW_LINE_TO && k + 1 < drawData.length) {
           if (!curSub) {
-            curSub = { vPts: [], uPts: [], hasCurve: false, isClosed: false };
+            curSub = { vPts: [], uPts: [], cmds: [], hasCurve: false, isClosed: false };
             subpaths.push(curSub);
           }
-          pushCoord(drawData[k++], drawData[k++], curSub);
+          const [vx, vy] = pushCoord(drawData[k++], drawData[k++], curSub);
+          curSub.cmds.push({ op: 'L', x: vx, y: vy });
         } else if (dOp === DRAW_CURVE_TO && k + 5 < drawData.length) {
-          k += 4;
+          const cx1 = drawData[k++];
+          const cy1 = drawData[k++];
+          const cx2 = drawData[k++];
+          const cy2 = drawData[k++];
           const x = drawData[k++];
           const y = drawData[k++];
           if (curSub) {
             curSub.hasCurve = true;
-            pushCoord(x, y, curSub);
+            const [vc1x, vc1y] = pushCoord(cx1, cy1, curSub);
+            const [vc2x, vc2y] = pushCoord(cx2, cy2, curSub);
+            const [vx, vy] = pushCoord(x, y, curSub);
+            curSub.cmds.push({
+              op: 'C',
+              cp1x: vc1x,
+              cp1y: vc1y,
+              cp2x: vc2x,
+              cp2y: vc2y,
+              x: vx,
+              y: vy,
+            });
           }
         } else if (dOp === DRAW_QUAD_TO && k + 3 < drawData.length) {
-          k += 2;
+          const cx = drawData[k++];
+          const cy = drawData[k++];
           const x = drawData[k++];
           const y = drawData[k++];
           if (curSub) {
             curSub.hasCurve = true;
-            pushCoord(x, y, curSub);
+            const [vcx, vcy] = pushCoord(cx, cy, curSub);
+            const [vx, vy] = pushCoord(x, y, curSub);
+            curSub.cmds.push({ op: 'Q', cpx: vcx, cpy: vcy, x: vx, y: vy });
           }
         } else if (dOp === DRAW_CLOSE_PATH) {
           if (curSub) {
             curSub.isClosed = true;
+            curSub.cmds.push({ op: 'Z' });
           }
         } else {
           break;
@@ -1470,6 +1731,7 @@ function extractImageRegionsFromOperatorList(
       }
       if (implicitClose && curSub) {
         curSub.isClosed = true;
+        curSub.cmds.push({ op: 'Z' });
       }
 
       const addLineCandidate = (cand: VectorLineCandidate) => {
@@ -1499,8 +1761,48 @@ function extractImageRegionsFromOperatorList(
             if (vy < cMinY) cMinY = vy;
             if (vy > cMaxY) cMaxY = vy;
           }
-          if (cMaxX - cMinX <= 18 && cMaxY - cMinY <= 18) {
+          let uMinX = Infinity;
+          let uMinY = Infinity;
+          let uMaxX = -Infinity;
+          let uMaxY = -Infinity;
+          for (const [ux, uy] of sub.uPts) {
+            if (ux < uMinX) uMinX = ux;
+            if (ux > uMaxX) uMaxX = ux;
+            if (uy < uMinY) uMinY = uy;
+            if (uy > uMaxY) uMaxY = uy;
+          }
+          const cx0 = Math.max(0, cMinX);
+          const cy0 = Math.max(0, cMinY);
+          const cx1 = Math.min(viewport.width, cMaxX);
+          const cy1 = Math.min(viewport.height, cMaxY);
+          const cw = cx1 - cx0;
+          const ch = cy1 - cy0;
+          if (cw <= 18 && ch <= 18) {
             glyphStrokeNoisePoints.push({ x: (cMinX + cMaxX) * 0.5, y: (cMinY + cMaxY) * 0.5 });
+          }
+          if (
+            cw >= 14 &&
+            ch >= 14 &&
+            !(cw >= viewport.width * 0.9 && ch >= viewport.height * 0.9) &&
+            vectorGraphicParts.length < 400
+          ) {
+            vectorGraphicParts.push({
+              rx: cx0,
+              ry: cy0,
+              rw: cw,
+              rh: ch,
+              opIndex: i,
+              pdfUserRect: { minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY },
+              hasCurve: true,
+              subpath: {
+                cmds: sub.cmds,
+                isFill,
+                isStroke,
+                fillColor,
+                strokeColor,
+                strokeWidth: effStrokeW,
+              },
+            });
           }
           continue;
         }
@@ -1979,6 +2281,114 @@ function extractImageRegionsFromOperatorList(
     }
   }
 
+  // Raggruppa forme vettoriali curve (loghi, timbri, icone, diagrammi) evitando le righe di testo vettorializzato
+  if (vectorGraphicParts.length > 0) {
+    const usedPart = new Array<boolean>(vectorGraphicParts.length).fill(false);
+    const maxGap = 6;
+    const pageArea = Math.max(1, viewport.width * viewport.height);
+
+    for (let i = 0; i < vectorGraphicParts.length; i++) {
+      if (usedPart[i]) continue;
+      const seed = vectorGraphicParts[i];
+      usedPart[i] = true;
+      const cluster = [seed];
+      let minX = seed.rx;
+      let minY = seed.ry;
+      let maxX = seed.rx + seed.rw;
+      let maxY = seed.ry + seed.rh;
+
+      let expanded = true;
+      while (expanded) {
+        expanded = false;
+        for (let j = 0; j < vectorGraphicParts.length; j++) {
+          if (usedPart[j]) continue;
+          const cand = vectorGraphicParts[j];
+          const cx0 = cand.rx;
+          const cy0 = cand.ry;
+          const cx1 = cand.rx + cand.rw;
+          const cy1 = cand.ry + cand.rh;
+          if (
+            cx0 <= maxX + maxGap &&
+            cx1 >= minX - maxGap &&
+            cy0 <= maxY + maxGap &&
+            cy1 >= minY - maxGap
+          ) {
+            const nextW = Math.max(maxX, cx1) - Math.min(minX, cx0);
+            const nextH = Math.max(maxY, cy1) - Math.min(minY, cy0);
+            if ((nextW * nextH) / pageArea > 0.65) continue;
+            usedPart[j] = true;
+            cluster.push(cand);
+            minX = Math.min(minX, cx0);
+            minY = Math.min(minY, cy0);
+            maxX = Math.max(maxX, cx1);
+            maxY = Math.max(maxY, cy1);
+            expanded = true;
+          }
+        }
+      }
+
+      const rw = Number((maxX - minX).toFixed(2));
+      const rh = Number((maxY - minY).toFixed(2));
+      if (rw < 14 || rh < 14) continue;
+      if (rw >= viewport.width * 0.85 && rh >= viewport.height * 0.85) continue;
+
+      const rx = Number(minX.toFixed(2));
+      const ry = Number(minY.toFixed(2));
+      let uMinX = Infinity;
+      let uMinY = Infinity;
+      let uMaxX = -Infinity;
+      let uMaxY = -Infinity;
+      let maxOpIdx = -1;
+      for (const item of cluster) {
+        if (item.pdfUserRect.minX < uMinX) uMinX = item.pdfUserRect.minX;
+        if (item.pdfUserRect.minY < uMinY) uMinY = item.pdfUserRect.minY;
+        if (item.pdfUserRect.maxX > uMaxX) uMaxX = item.pdfUserRect.maxX;
+        if (item.pdfUserRect.maxY > uMaxY) uMaxY = item.pdfUserRect.maxY;
+        if (item.opIndex > maxOpIdx) maxOpIdx = item.opIndex;
+      }
+
+      const overlapsExisting = rawRegions.some((r) => {
+        const ox = Math.max(0, Math.min(rx + rw, r.x + r.width) - Math.max(rx, r.x));
+        const oy = Math.max(0, Math.min(ry + rh, r.y + r.height) - Math.max(ry, r.y));
+        const ov = ox * oy;
+        const rArea = Math.max(1, r.width * r.height);
+        const cArea = Math.max(1, rw * rh);
+        return ov / Math.min(rArea, cArea) >= 0.48;
+      });
+      if (overlapsExisting) continue;
+
+      const id = generateId('line');
+      imageStreamOpIndexMap.set(id, maxOpIdx);
+      deferredVectorLineParamsMap.set(id, {
+        rx,
+        ry,
+        rw,
+        rh,
+        mode: 'path',
+        color: cluster[0].subpath.fillColor || cluster[0].subpath.strokeColor || '#0f172a',
+        subpaths: cluster.map((c) => c.subpath),
+      });
+
+      rawRegions.push({
+        id,
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+        kind: 'segmented',
+        isSegmentedSubImage: false,
+        originalRect: { x: rx, y: ry, width: rw, height: rh },
+        pdfUserRect: { minX: uMinX, minY: uMinY, maxX: uMaxX, maxY: uMaxY },
+        pixelWidth: undefined,
+        pixelHeight: undefined,
+        imageDataUrl: undefined,
+        extraRotation: 0,
+        isModified: false,
+        isDeleted: false,
+      });
+    }
+  }
+
   return {
     regions: rawRegions,
     maxNativeImageDpi:
@@ -1988,10 +2398,15 @@ function extractImageRegionsFromOperatorList(
 
 export async function loadTextlessPdfDocument(
   originalBytes: Uint8Array,
-  imageRedactionsByPageIndex?: Map<number, PdfImageRedactionZone[]>
+  imageRedactionsByPageIndex?: Map<number, PdfImageRedactionZone[]>,
+  targetPageIndices?: Set<number>
 ): Promise<pdfjsLib.PDFDocumentProxy | null> {
   try {
-    const textlessBytes = await buildTextlessPdfBytes(originalBytes, imageRedactionsByPageIndex);
+    const textlessBytes = await buildTextlessPdfBytes(
+      originalBytes,
+      imageRedactionsByPageIndex,
+      targetPageIndices
+    );
     const task = pdfjsLib.getDocument(
       buildPdfJsDocumentParams({
         data: textlessBytes.slice(),
@@ -2185,7 +2600,8 @@ export async function parsePdfPageModel(
 
     const styleInfo = styles?.[item.fontName];
     const isVerticalWriting = Boolean(styleInfo?.vertical);
-    const rawAdvance = isVerticalWriting ? item.height || item.width : item.width;
+    const rawAdvanceUnscaled = isVerticalWriting ? item.height || item.width : item.width;
+    const rawAdvance = rawAdvanceUnscaled ? rawAdvanceUnscaled * userUnit : 0;
     const minAdvanceFloor = Math.max(0.35, fontSize * 0.28);
     const totalWidth =
       rawAdvance && rawAdvance > 0
@@ -2207,7 +2623,7 @@ export async function parsePdfPageModel(
     const uy = isVerticalWriting ? rawUx : rawUy;
     const vx = isVerticalWriting ? -rawVy : rawVx;
     const vy = isVerticalWriting ? rawVx : rawVy;
-    const isRotated = isVerticalWriting || Math.abs(uy) > 0.09 || ux < 0.96 || vy > -0.65;
+    const isRotated = isVerticalWriting || Math.abs(uy) > 0.02 || ux < 0.98 || vy > -0.85;
 
     const rawStr = normalizedItemStr;
 
@@ -2224,7 +2640,8 @@ export async function parsePdfPageModel(
           trimmedSeg
         ) || /[\u0300-\u036f]/.test(trimmedSeg.normalize('NFD'));
 
-      const rawItemHeight = isVerticalWriting ? item.width : item.height;
+      const rawItemHeightUnscaled = isVerticalWriting ? item.width : item.height;
+      const rawItemHeight = rawItemHeightUnscaled ? rawItemHeightUnscaled * userUnit : 0;
       const effectiveItemHeight =
         rawItemHeight && rawItemHeight > 0
           ? Math.min(fontSize * 1.12, Math.max(fontSize * 0.72, rawItemHeight))
@@ -2269,6 +2686,8 @@ export async function parsePdfPageModel(
 
       return {
         ...clamped,
+        segBaseX: sx,
+        segBaselineY: sy,
         alongStart: ux * sx + uy * sy,
         alongEnd: ux * ex + uy * ey,
         perpCoord: -uy * sx + ux * sy,
@@ -2336,17 +2755,35 @@ export async function parsePdfPageModel(
     let matchedOpIndex: number | undefined;
     let matchedInvisibleTr = false;
     if (textOps.length > 0) {
-      const maxDist = Math.max(4, fontSize * 1.35);
+      const maxDist = Math.max(4, fontSize * 1.45);
+      const maxPerpDist = Math.max(2.6, fontSize * 0.45);
       let bestScore = Infinity;
       for (const tOp of textOps) {
         const d = Math.hypot(tOp.vx - baseX, tOp.vy - baselineY);
-        if (d > maxDist) continue;
-        const isInvis = tOp.trMode === 3 || tOp.trMode === 7;
-        const score = d + (isInvis ? 2.5 : 0);
-        if (score < bestScore) {
-          bestScore = score;
-          matchedOpIndex = tOp.opIndex;
-          matchedInvisibleTr = isInvis;
+        if (d <= maxDist) {
+          const score = d + (tOp.isInvisible ? 1.5 : 0);
+          if (score < bestScore) {
+            bestScore = score;
+            matchedOpIndex = tOp.opIndex;
+            matchedInvisibleTr = tOp.isInvisible;
+          }
+          continue;
+        }
+        // Gestisce più showText/showSpacedText sulla stessa riga dopo un singolo Tm/Td
+        const dirDot = ux * tOp.ux + uy * tOp.uy;
+        if (dirDot >= 0.94) {
+          const dx = baseX - tOp.vx;
+          const dy = baselineY - tOp.vy;
+          const alongDist = dx * ux + dy * uy;
+          const perpDist = Math.abs(-dx * uy + dy * ux);
+          if (perpDist <= maxPerpDist && alongDist >= -8 && alongDist <= totalWidth + 420) {
+            const score = 10 + perpDist * 3 + alongDist * 0.04 + (tOp.isInvisible ? 1.5 : 0);
+            if (score < bestScore) {
+              bestScore = score;
+              matchedOpIndex = tOp.opIndex;
+              matchedInvisibleTr = tOp.isInvisible;
+            }
+          }
         }
       }
     }
@@ -2438,8 +2875,8 @@ export async function parsePdfPageModel(
         y: boxRect.y,
         width: boxRect.width,
         height: boxRect.height,
-        baseX,
-        baselineY,
+        baseX: boxRect.segBaseX,
+        baselineY: boxRect.segBaselineY,
         fontSize,
         fontScaleX,
         isRotated,
@@ -2464,8 +2901,8 @@ export async function parsePdfPageModel(
         y: boxRect.y,
         width: boxRect.width,
         height: boxRect.height,
-        baseX,
-        baselineY,
+        baseX: boxRect.segBaseX,
+        baselineY: boxRect.segBaselineY,
         fontSize,
         fontScaleX,
         isRotated,
@@ -2873,12 +3310,14 @@ export async function parsePdfPageModel(
 
   for (const blk of mergedBlocks) {
     if (blk._isRotated) {
-      blockOrientationMetaMap.set(blk.id, {
+      const orientMeta: TextBlockOrientation = {
         ux: blk._ux,
         uy: blk._uy,
         dxFromBoxX: blk._baseX - blk.x,
         dyFromBoxY: blk._baselineY - blk.y,
-      });
+      };
+      blk.orientation = orientMeta;
+      blockOrientationMetaMap.set(blk.id, orientMeta);
     }
   }
 

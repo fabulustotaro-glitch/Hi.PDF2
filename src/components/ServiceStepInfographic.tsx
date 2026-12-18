@@ -6,6 +6,7 @@ import {
   FileArchive,
   FilePlus2,
   FileText,
+  LayoutTemplate,
   Lock,
   Minimize2,
   PenLine,
@@ -40,6 +41,12 @@ const THEMES: Record<SuiteServiceId, ThemeSpec> = {
     numText: 'text-blue-600 dark:text-blue-400',
     barBorder: 'border-slate-200/80 dark:border-slate-700/75',
   },
+  templates: {
+    iconBox:
+      'border-violet-200/80 bg-violet-50/75 text-violet-600 dark:border-violet-800/60 dark:bg-violet-950/55 dark:text-violet-400',
+    numText: 'text-violet-600 dark:text-violet-400',
+    barBorder: 'border-slate-200/80 dark:border-slate-700/75',
+  },
   merge: {
     iconBox:
       'border-indigo-200/80 bg-indigo-50/75 text-indigo-600 dark:border-indigo-800/60 dark:bg-indigo-950/55 dark:text-indigo-400',
@@ -68,9 +75,14 @@ const THEMES: Record<SuiteServiceId, ThemeSpec> = {
 
 const STEPS_BY_SERVICE: Record<SuiteServiceId, StepSpec[]> = {
   edit: [
-    { num: '01', title: 'Carica & Riconosci', hint: 'OCR locale', Icon: ScanText },
+    { num: '01', title: 'Carica & Riconosci', hint: 'OCR/IMAGE manuale', Icon: ScanText },
     { num: '02', title: 'Modifica Testo', hint: 'Senza tracce', Icon: PenLine },
     { num: '03', title: 'Esporta Fedele', hint: 'PDF · DOCX', Icon: Download },
+  ],
+  templates: [
+    { num: '01', title: 'Scegli il Master', hint: '30 modelli · 9 categorie', Icon: LayoutTemplate },
+    { num: '02', title: 'Personalizza Testi', hint: 'Subito in Edita.PDF', Icon: PenLine },
+    { num: '03', title: 'Esporta Pronto', hint: 'PDF ad alta resa', Icon: Download },
   ],
   merge: [
     { num: '01', title: 'Carica più PDF', hint: 'Coda file', Icon: FilePlus2 },

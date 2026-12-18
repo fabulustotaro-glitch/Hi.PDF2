@@ -15,6 +15,7 @@ interface AccountMenuButtonProps {
 
 const SERVICE_LABEL_MAP: Record<SuiteServiceId, string> = {
   edit: 'Edita',
+  templates: 'Modelli',
   merge: 'Unisci',
   compress: 'Comprimi',
   convert: 'Converti',
@@ -23,6 +24,7 @@ const SERVICE_LABEL_MAP: Record<SuiteServiceId, string> = {
 
 const SERVICE_BADGE_MAP: Record<SuiteServiceId, string> = {
   edit: 'bg-blue-50 text-blue-700 dark:bg-blue-950/70 dark:text-blue-300',
+  templates: 'bg-violet-50 text-violet-700 dark:bg-violet-950/70 dark:text-violet-300',
   merge: 'bg-indigo-50 text-indigo-700 dark:bg-indigo-950/70 dark:text-indigo-300',
   compress: 'bg-red-50 text-red-700 dark:bg-red-950/70 dark:text-red-300',
   convert: 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-300',

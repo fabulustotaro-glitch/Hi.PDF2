@@ -115,7 +115,7 @@ export async function renderPageCanvasForAnalysis(
   const isLargeSheet = Math.max(baseVp.width, baseVp.height) > 900;
   const effectiveDesired = Math.max(
     desiredScale,
-    isCompactDevice ? 2.15 : sparseOrNoNativeText ? 2.85 : 2.35
+    isCompactDevice ? 2.2 : sparseOrNoNativeText ? 3.0 : 2.5
   );
   const rawSafeScale = computeSafePreviewScale(
     baseVp.width,
@@ -130,8 +130,8 @@ export async function renderPageCanvasForAnalysis(
     : sparseOrNoNativeText && isLargeSheet
       ? 3800
       : sparseOrNoNativeText
-        ? 3200
-        : 2800;
+        ? 3400
+        : 3000;
   const analysisAreaCap = isCompactDevice
     ? sparseOrNoNativeText
       ? 4_500_000
@@ -201,21 +201,26 @@ function isLikelyOcrNoise(text: string, confidence: number): boolean {
   const trimmed = text.trim();
   if (!trimmed) return true;
 
-  // Scarta falsi glifi generati da linee di separazione/bordi tabella (|, │, ┃, ¦, _, ─)
-  if (/^[|│┃¦‖_─━═\-–—]+$/.test(trimmed)) {
+  // Scarta falsi glifi generati da linee/bordi/simboli grafici/punteggiatura isolata
+  if (
+    /^[|│┃¦‖_─━═\-–—▀▁▂▃▄▅▆▇█▉▊▋▌▍▎▏▐░▒▓■□▪▫▬▲△▼▽◆◇○●◎★☆•·\[\]{}()<>.,:;'"`~^*+=\\\/]+$/.test(
+      trimmed
+    )
+  ) {
     return true;
   }
 
   const alnumOnly = trimmed.replace(/[^A-Za-z0-9À-ÖØ-öø-ÿ]/g, '');
   if (alnumOnly.length === 0) {
     // Consenti singoli simboli tecnici essenziali (€, $, %, Ø, °) con buona confidenza
-    return !(trimmed.length === 1 && /[€$%°Øø±]/.test(trimmed) && confidence >= 28);
+    return !(trimmed.length === 1 && /[€$%°Øø±]/.test(trimmed) && confidence >= 32);
   }
 
   if (trimmed.length === 1) {
-    if (/^[0-9]$/.test(trimmed)) return confidence < 10;
-    if (/^[A-Za-zÀ-ÖØ-öø-ÿ]$/.test(trimmed)) return confidence < 18;
-    return confidence < 14;
+    if (/^[l|I!1]$/.test(trimmed) && confidence < 42) return true;
+    if (/^[0-9]$/.test(trimmed)) return confidence < 12;
+    if (/^[A-Za-zÀ-ÖØ-öø-ÿ]$/.test(trimmed)) return confidence < 20;
+    return confidence < 16;
   }
 
   // Preserva sigle tecniche, codici alfanumerici (APD1, APC3, SAP, LED) e numeri con trattini/punti (A-1, 12.5, 3/2)
@@ -225,15 +230,15 @@ function isLikelyOcrNoise(text: string, confidence: number): boolean {
     (/[0-9]/.test(alnumOnly) || /^[A-ZÀ-ÖØ-Þ]{2,10}$/.test(alnumOnly) || /[-._/]/.test(trimmed));
 
   if (isTechnicalCodeOrNumber) {
-    return confidence < 7;
+    return confidence < 8;
   }
 
   if (trimmed.length >= 4 && alnumOnly.length / trimmed.length < 0.3 && confidence < 45) {
     return true;
   }
 
-  if (trimmed.length <= 2 && confidence < 18) return true;
-  if (confidence < 14 && alnumOnly.length < 3) return true;
+  if (trimmed.length <= 2 && confidence < 20) return true;
+  if (confidence < 16 && alnumOnly.length < 3) return true;
   return false;
 }
 
@@ -761,6 +766,125 @@ function buildLineCleanOcrCanvas(
   return { cleanCanvas: out, didClean: false, inkCount };
 }
 
+/**
+ * Extracts only dark/colored header or banner bands (luminance <= 130) that contain
+ * light foreground text (luminance >= 185) and inverts them onto white paper so OCR
+ * recovers white-on-dark titles without scanning empty light regions.
+ */
+function buildInvertedBannerOcrCanvas(src: HTMLCanvasElement): HTMLCanvasElement | null {
+  const w = src.width;
+  const h = src.height;
+  const srcCtx = src.getContext('2d', { willReadFrequently: true });
+  if (!srcCtx || w < 32 || h < 32) return null;
+
+  const imgData = srcCtx.getImageData(0, 0, w, h);
+  const srcPx = imgData.data;
+  const darkRowMask = new Uint8Array(h);
+  const stepX = Math.max(1, Math.floor(w / 160));
+  let activeDarkRows = 0;
+
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    let darkCount = 0;
+    let brightCount = 0;
+    let sampled = 0;
+    for (let x = 0; x < w; x += stepX) {
+      const idx = (rowOff + x) * 4;
+      if (srcPx[idx + 3] < 64) continue;
+      const lum = 0.299 * srcPx[idx] + 0.587 * srcPx[idx + 1] + 0.114 * srcPx[idx + 2];
+      sampled++;
+      if (lum <= 130) darkCount++;
+      else if (lum >= 185) brightCount++;
+    }
+    if (sampled >= 8 && darkCount >= sampled * 0.22 && brightCount >= 2) {
+      darkRowMask[y] = 1;
+      activeDarkRows++;
+    }
+  }
+
+  if (activeDarkRows < 10) return null;
+
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const outCtx = out.getContext('2d', { willReadFrequently: true });
+  if (!outCtx) {
+    out.width = 0;
+    out.height = 0;
+    return null;
+  }
+
+  const outData = outCtx.createImageData(w, h);
+  const dst = outData.data;
+  for (let y = 0; y < h; y++) {
+    const rowOff = y * w;
+    if (!darkRowMask[y]) {
+      for (let x = 0; x < w; x++) {
+        const idx = (rowOff + x) * 4;
+        dst[idx] = 255;
+        dst[idx + 1] = 255;
+        dst[idx + 2] = 255;
+        dst[idx + 3] = 255;
+      }
+      continue;
+    }
+
+    for (let x = 0; x < w; x++) {
+      const idx = (rowOff + x) * 4;
+      const lum = 0.299 * srcPx[idx] + 0.587 * srcPx[idx + 1] + 0.114 * srcPx[idx + 2];
+      // Invert bright ink inside dark regions to crisp dark text on white
+      const inv = lum >= 145 ? Math.max(0, Math.min(255, Math.round((255 - lum) * 1.4))) : 255;
+      dst[idx] = inv;
+      dst[idx + 1] = inv;
+      dst[idx + 2] = inv;
+      dst[idx + 3] = 255;
+    }
+  }
+
+  outCtx.putImageData(outData, 0, 0);
+  return out;
+}
+
+/**
+ * Enhances low-contrast gray or faded scanned text for clearer Tesseract decoding.
+ */
+function buildBoostedContrastOcrCanvas(src: HTMLCanvasElement): HTMLCanvasElement | null {
+  const w = src.width;
+  const h = src.height;
+  const srcCtx = src.getContext('2d', { willReadFrequently: true });
+  if (!srcCtx || w < 32 || h < 32) return null;
+
+  const imgData = srcCtx.getImageData(0, 0, w, h);
+  const d = imgData.data;
+  const total = w * h;
+  const paperLum = estimateStripPaperLuminance(d, total);
+  const lowLum = Math.max(10, paperLum - 125);
+  const highLum = Math.max(lowLum + 20, paperLum - 14);
+  const span = highLum - lowLum;
+
+  for (let i = 0; i < total; i++) {
+    const idx = i * 4;
+    const lum = 0.299 * d[idx] + 0.587 * d[idx + 1] + 0.114 * d[idx + 2];
+    const mapped = Math.max(0, Math.min(255, Math.round(((lum - lowLum) / span) * 255)));
+    d[idx] = mapped;
+    d[idx + 1] = mapped;
+    d[idx + 2] = mapped;
+    d[idx + 3] = 255;
+  }
+
+  const out = document.createElement('canvas');
+  out.width = w;
+  out.height = h;
+  const outCtx = out.getContext('2d', { willReadFrequently: true });
+  if (!outCtx) {
+    out.width = 0;
+    out.height = 0;
+    return null;
+  }
+  outCtx.putImageData(imgData, 0, 0);
+  return out;
+}
+
 function mapRotatedBboxToOrigPx(
   bbox: BboxRect,
   rotCW: RotCW,
@@ -1074,18 +1198,33 @@ export async function recognizeTextFromCanvasWithWorker(
     const pass0 = await runOcrPassOnCanvas(worker, cleanCanvas, 0);
     const passes: OcrPassResult[] = [pass0];
 
+    // If initial pass shows weak confidence or sparse words, run a stretched-contrast pass on faint gray scans
+    if (pass0.avgConf < 54 || pass0.validWordCount < 14) {
+      const contrastCanvas = buildBoostedContrastOcrCanvas(cleanCanvas);
+      if (contrastCanvas) {
+        try {
+          const contrastPass = await runOcrPassOnCanvas(worker, contrastCanvas, 0);
+          passes.push(contrastPass);
+        } finally {
+          contrastCanvas.width = 0;
+          contrastCanvas.height = 0;
+        }
+      }
+    }
+
+    const bestUpright = [...passes].sort((a, b) => b.score - a.score)[0];
     const strongUpright =
-      pass0.highConfWordCount >= 10 &&
-      pass0.validWordCount >= 14 &&
-      pass0.validAlnumChars >= 65 &&
-      pass0.avgConf >= 58;
+      bestUpright.highConfWordCount >= 10 &&
+      bestUpright.validWordCount >= 14 &&
+      bestUpright.validAlnumChars >= 65 &&
+      bestUpright.avgConf >= 58;
     const needsOrientationProbe =
       !strongUpright &&
-      (pass0.highConfWordCount < 8 ||
-        pass0.validWordCount < 12 ||
-        pass0.validAlnumChars < 50 ||
-        (inkCount > 12000 && pass0.validAlnumChars < 160) ||
-        pass0.avgConf < 54);
+      (bestUpright.highConfWordCount < 8 ||
+        bestUpright.validWordCount < 12 ||
+        bestUpright.validAlnumChars < 50 ||
+        (inkCount > 12000 && bestUpright.validAlnumChars < 160) ||
+        bestUpright.avgConf < 54);
 
     if (needsOrientationProbe) {
       const c270 = createRotatedCanvas(cleanCanvas, 270);
@@ -1108,8 +1247,8 @@ export async function recognizeTextFromCanvasWithWorker(
       }
       passes.push(pass90);
 
-      const bestSoFar = Math.max(pass0.score, pass270.score, pass90.score);
-      if (Math.max(pass270.score, pass90.score) < Math.max(30, pass0.score * 1.25) && bestSoFar < 120) {
+      const bestSoFar = Math.max(bestUpright.score, pass270.score, pass90.score);
+      if (Math.max(pass270.score, pass90.score) < Math.max(30, bestUpright.score * 1.25) && bestSoFar < 120) {
         const c180 = createRotatedCanvas(cleanCanvas, 180);
         try {
           const pass180 = await runOcrPassOnCanvas(worker, c180, 180);
@@ -1123,6 +1262,25 @@ export async function recognizeTextFromCanvasWithWorker(
 
     passes.sort((a, b) => b.score - a.score);
     const primaryPass = passes[0];
+
+    // Recover bright/white text rendered inside dark banners/headers/badges
+    const invertedPassSegments: OcrSegment[] = [];
+    if (primaryPass.rotCW === 0 || primaryPass.rotCW === 180) {
+      const invCanvas = buildInvertedBannerOcrCanvas(cleanCanvas);
+      if (invCanvas) {
+        try {
+          const invPass = await runOcrPassOnCanvas(worker, invCanvas, 0);
+          for (const seg of invPass.segments) {
+            if (seg.confidence >= 42) {
+              invertedPassSegments.push(seg);
+            }
+          }
+        } finally {
+          invCanvas.width = 0;
+          invCanvas.height = 0;
+        }
+      }
+    }
 
     const parseHexRgb = (hex: string): [number, number, number] | null => {
       const m = /^#?([0-9a-f]{6})$/i.exec((hex || '').trim());
@@ -1466,13 +1624,17 @@ export async function recognizeTextFromCanvasWithWorker(
       }
 
       const id = generateId('ocr');
-      if (rotCW !== 0) {
-        registerBlockOrientationMeta(id, {
-          ux,
-          uy,
-          dxFromBoxX: anchorXPt - x,
-          dyFromBoxY: anchorYPt - y,
-        });
+      const ocrOrientation =
+        rotCW !== 0
+          ? {
+              ux,
+              uy,
+              dxFromBoxX: anchorXPt - x,
+              dyFromBoxY: anchorYPt - y,
+            }
+          : undefined;
+      if (ocrOrientation) {
+        registerBlockOrientationMeta(id, ocrOrientation);
       }
 
       return {
@@ -1483,6 +1645,7 @@ export async function recognizeTextFromCanvasWithWorker(
         width: Number(width.toFixed(2)),
         height: Number(height.toFixed(2)),
         baselineY,
+        ...(ocrOrientation ? { orientation: ocrOrientation } : {}),
         originalText: seg.text,
         text: seg.text,
         fontSize,
@@ -1512,6 +1675,14 @@ export async function recognizeTextFromCanvasWithWorker(
     const blocks: TextBlock[] = [];
     for (const seg of primaryPass.segments) {
       const blk = emitSegmentBlock(seg, primaryPass.rotCW, blocks);
+      if (blk) blocks.push(blk);
+    }
+
+    // Integra testi bianchi/chiari estratti su bande/intestazioni scure
+    for (const seg of invertedPassSegments) {
+      const alnum = seg.text.replace(/[^A-Za-z0-9À-ÖØ-öø-ÿ]/g, '');
+      if (alnum.length < 2 && seg.confidence < 62) continue;
+      const blk = emitSegmentBlock(seg, 0, blocks);
       if (blk) blocks.push(blk);
     }
 

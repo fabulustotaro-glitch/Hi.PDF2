@@ -66,13 +66,14 @@ import {
 import { buildPdfJsDocumentParams } from './pdfjsConfig';
 import {
   ensureReadableTextColor,
-  getBlockOrientationMeta,
+  getEffectiveBlockOrientation,
   hydratePdfJsPageFontBinaries,
   isBlockDrawnBeforeImage,
   isBlockInvisibleRenderingMode,
   loadTextOnlyPdfDocument,
   loadTextlessPdfDocument,
   parsePdfPageModel,
+  rotateBlockOrientation90CWOnBlock,
   sampleBackgroundColorFromCanvas,
   sampleTextAndBackgroundColors,
 } from './pdfLoader';
@@ -178,8 +179,8 @@ export function estimateOutputSizeBytes(
             b.isDeleted ||
             b.source === 'added' ||
             b.text !== b.originalText ||
-            Math.abs(b.x - b.maskRect.x) > 0.25 ||
-            Math.abs(b.y - b.maskRect.y) > 0.25
+            Math.abs(b.x - b.maskRect.x) > 0.05 ||
+            Math.abs(b.y - b.maskRect.y) > 0.05
         ) || Boolean(pages[idx].images?.some((img) => img.isModified || img.isDeleted))
     );
     if (modifiedSelected.length === 0 && !hasRotations && pageCount === pages.length) {
@@ -269,7 +270,7 @@ function drawSingleTextBlockOnCanvas(
 
   const lines = block.text.split('\n');
   const lineHeight = pxSize * 1.18;
-  const orient = getBlockOrientationMeta(block.id);
+  const orient = getEffectiveBlockOrientation(block);
   const ux = orient?.ux ?? 1;
   const uy = orient?.uy ?? 0;
   const angleRad = orient ? Math.atan2(uy, ux) : 0;
@@ -280,9 +281,11 @@ function drawSingleTextBlockOnCanvas(
       ? block.baselineY
       : block.y + effectiveFontSize * 0.82;
 
+  const calSpanW = block.maskRect.width > 4 ? block.maskRect.width : block.width;
+  const calSpanH = block.maskRect.height > 4 ? block.maskRect.height : block.height;
   const orientedSpanPt = orient
-    ? Math.hypot(block.width * ux, block.height * uy)
-    : block.width;
+    ? Math.hypot(calSpanW * ux, calSpanH * uy)
+    : calSpanW;
 
   const cal = computeBlockTypographyCalibration(block, orientedSpanPt);
   const ptToRenderPx = effectiveFontSize > 0 ? renderPx / effectiveFontSize : scale / sizeScale;
@@ -352,10 +355,28 @@ export function drawModifiedBlocksTextOnCanvas(
   scale: number,
   excludeBlockId?: string
 ) {
+  const hasCanvasBg = ctx.canvas.width > 0 && ctx.canvas.height > 0;
   for (const block of blocks) {
     if (block.isDeleted || block.id === excludeBlockId) continue;
     if (!block.isModified && block.source !== 'added') continue;
-    drawSingleTextBlockOnCanvas(ctx, block, scale);
+    const isMoved =
+      Math.abs(block.x - block.maskRect.x) > 0.05 ||
+      Math.abs(block.y - block.maskRect.y) > 0.05;
+    let colorOverride: string | undefined;
+    if (isMoved && hasCanvasBg) {
+      const destBg = sampleBackgroundColorFromCanvas(
+        ctx.canvas,
+        {
+          x: block.x,
+          y: block.y,
+          width: Math.max(8, block.width),
+          height: Math.max(8, block.height),
+        },
+        scale
+      );
+      colorOverride = ensureReadableTextColor(block.color || '#0f172a', destBg);
+    }
+    drawSingleTextBlockOnCanvas(ctx, block, scale, colorOverride);
   }
 }
 
@@ -413,6 +434,8 @@ export function isOcrBlockOwnedByEditedImage(
   }
   const bounds = getBlockVisualEnvelope(block);
   const area = Math.max(1, bounds.width * bounds.height);
+  const cx = bounds.x + bounds.width / 2;
+  const cy = bounds.y + bounds.height / 2;
   for (const img of imageRegions) {
     if (!img.isModified && !img.isDeleted) continue;
     const orig = img.originalRect ?? {
@@ -421,7 +444,9 @@ export function isOcrBlockOwnedByEditedImage(
       width: img.width,
       height: img.height,
     };
-    if (rectOverlapArea(bounds, orig) / area >= 0.45) {
+    const centerInside =
+      cx >= orig.x && cx <= orig.x + orig.width && cy >= orig.y && cy <= orig.y + orig.height;
+    if (centerInside || rectOverlapArea(bounds, orig) / area >= 0.36) {
       return true;
     }
   }
@@ -441,6 +466,7 @@ export function isBlockOccludedByEditedImage(
   }
   const bounds = getBlockVisualEnvelope(block);
   const area = Math.max(1, bounds.width * bounds.height);
+  const isInvisible = isBlockInvisibleRenderingMode(block.id);
   for (const img of imageRegions) {
     if ((!img.isModified && !img.isDeleted) || img.kind === 'mask') continue;
     const orig = img.originalRect ?? {
@@ -451,8 +477,11 @@ export function isBlockOccludedByEditedImage(
     };
     if (Math.min(orig.width, orig.height) <= 8) continue;
     const cov = rectOverlapArea(bounds, orig) / area;
+    if (isInvisible && cov >= 0.35) {
+      return true;
+    }
     if (
-      cov >= 0.55 &&
+      cov >= 0.52 &&
       isBlockDrawnBeforeImage(block.id, img.id) &&
       isImageRegionOpaqueAtRect(img, bounds)
     ) {
@@ -1500,15 +1529,21 @@ interface LoadedEmbeddedFontEntry {
 
 interface PdfExportFontSession {
   outDoc: PDFDocument;
+  originalPdfBytes?: Uint8Array;
   standardCache: Map<StandardFonts, Promise<PDFFont>>;
   binaryCache: Map<string, Promise<LoadedEmbeddedFontEntry | null>>;
   fallbackTtfBytesCache: Map<string, Promise<Uint8Array | null>>;
   ottoPdfFonts: Set<PDFFont>;
   hydratedPageIndices: Set<number>;
   hydratedAllDocPages: boolean;
+  lazyTextOnlyDocPromise?: Promise<pdfjsLib.PDFDocumentProxy | null>;
+  lazyTextlessDocPromise?: Promise<pdfjsLib.PDFDocumentProxy | null>;
 }
 
-function createPdfExportFontSession(outDoc: PDFDocument): PdfExportFontSession {
+function createPdfExportFontSession(
+  outDoc: PDFDocument,
+  originalPdfBytes?: Uint8Array
+): PdfExportFontSession {
   try {
     outDoc.registerFontkit(
       fontkitInstance as unknown as Parameters<PDFDocument['registerFontkit']>[0]
@@ -1518,6 +1553,7 @@ function createPdfExportFontSession(outDoc: PDFDocument): PdfExportFontSession {
   }
   return {
     outDoc,
+    originalPdfBytes,
     standardCache: new Map(),
     binaryCache: new Map(),
     fallbackTtfBytesCache: new Map(),
@@ -1525,6 +1561,30 @@ function createPdfExportFontSession(outDoc: PDFDocument): PdfExportFontSession {
     hydratedPageIndices: new Set<number>(),
     hydratedAllDocPages: false,
   };
+}
+
+function getSessionTextOnlyDoc(
+  session: PdfExportFontSession
+): Promise<pdfjsLib.PDFDocumentProxy | null> {
+  if (!session.originalPdfBytes) return Promise.resolve(null);
+  if (!session.lazyTextOnlyDocPromise) {
+    session.lazyTextOnlyDocPromise = loadTextOnlyPdfDocument(session.originalPdfBytes).catch(
+      () => null
+    );
+  }
+  return session.lazyTextOnlyDocPromise;
+}
+
+function getSessionTextlessDoc(
+  session: PdfExportFontSession
+): Promise<pdfjsLib.PDFDocumentProxy | null> {
+  if (!session.originalPdfBytes) return Promise.resolve(null);
+  if (!session.lazyTextlessDocPromise) {
+    session.lazyTextlessDocPromise = loadTextlessPdfDocument(session.originalPdfBytes).catch(
+      () => null
+    );
+  }
+  return session.lazyTextlessDocPromise;
 }
 
 function hashFontBytes(bytes: Uint8Array): string {
@@ -1646,7 +1706,10 @@ async function getOrEmbedFontBinary(
       try {
         const fkFont = fontkitInstance.create(bytes);
         if (!fkFont || fkFont.numGlyphs <= 0) return null;
-        const subsetOk = await canSubsetFontSafely(bytes, fkFont);
+        // Skip @pdf-lib/fontkit subsetting on already-subsetted compact PDF fonts (< 160 KB)
+        // to avoid cmap/loca corruption that can make moved glyphs vanish in exported PDFs.
+        const subsetOk =
+          bytes.byteLength >= 160_000 && (await canSubsetFontSafely(bytes, fkFont));
         let pdfFont: PDFFont;
         if (subsetOk) {
           try {
@@ -1688,6 +1751,22 @@ async function finalizePdfExportFontSession(session: PdfExportFontSession): Prom
       normalizeEmbeddedOpenTypeDescriptor(session.outDoc, font);
     } catch {
       // Non-fatal: keep font as-is if already finalized
+    }
+  }
+  if (session.lazyTextOnlyDocPromise) {
+    try {
+      const toDoc = await session.lazyTextOnlyDocPromise;
+      void toDoc?.loadingTask?.destroy?.();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  if (session.lazyTextlessDocPromise) {
+    try {
+      const tlDoc = await session.lazyTextlessDocPromise;
+      void tlDoc?.loadingTask?.destroy?.();
+    } catch {
+      // Ignore cleanup errors
     }
   }
 }
@@ -1772,6 +1851,8 @@ function canEmbeddedFontEncode(
   let ok = false;
   try {
     const layout = entry.fkFont.layout(seq);
+    const isWhitespaceSeq = /^\s+$/.test(seq);
+    const isCombiningMark = /^[\u0300-\u036f]+$/.test(seq);
     if (
       layout &&
       Array.isArray(layout.glyphs) &&
@@ -1785,6 +1866,19 @@ function canEmbeddedFontEncode(
           typeof spaceGlyph?.advanceWidth === 'number' &&
           spaceGlyph.advanceWidth < upem * 0.08
         ) {
+          entry.directSupportCache.set(seq, false);
+          return false;
+        }
+      } else if (!isWhitespaceSeq && !isCombiningMark) {
+        const missingAdvanceOrOutline = layout.glyphs.some((g) => {
+          const gg = g as { advanceWidth?: number; path?: { commands?: unknown[] } };
+          if (typeof gg.advanceWidth === 'number' && gg.advanceWidth <= 0) return true;
+          if (gg.path && Array.isArray(gg.path.commands) && gg.path.commands.length === 0) {
+            return true;
+          }
+          return false;
+        });
+        if (missingAdvanceOrOutline) {
           entry.directSupportCache.set(seq, false);
           return false;
         }
@@ -1815,12 +1909,33 @@ function makeWinAnsiCharSafe(font: PDFFont, ch: string): string | null {
       '✕': 'x',
       '✖': 'x',
       '−': '-',
+      '–': '-',
+      '—': '-',
+      '“': '"',
+      '”': '"',
+      '‘': "'",
+      '’': "'",
+      '…': '...',
+      '•': '-',
+      '×': 'x',
+      '÷': '/',
+      '°': 'o',
+      '€': 'EUR',
     };
     const rep = replacements[ch];
     if (rep) {
       try {
         font.encodeText(rep);
         return rep;
+      } catch {
+        // continue to NFD fallback
+      }
+    }
+    const stripped = ch.normalize('NFC').normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (stripped && stripped !== ch) {
+      try {
+        font.encodeText(stripped);
+        return stripped;
       } catch {
         return null;
       }
@@ -1933,105 +2048,127 @@ async function resolvePdfLineRuns(
     }
   };
 
-  const chars = Array.from(line);
-  const rawSegments: PdfExportTextRun[] = [];
-  let idx = 0;
-
-  while (idx < chars.length) {
-    const ch = chars[idx];
-    const isSpace = ch === ' ' || ch === '\t';
-
-    if (isSpace) {
+  const isEditedBlock = block.text !== block.originalText || block.source === 'added';
+  const resolveSingleChar = async (
+    chars: string[],
+    pos: number,
+    prevRun: PdfExportTextRun | undefined
+  ): Promise<{ consumed: number; run: PdfExportTextRun; usedFallbackBasic?: boolean }> => {
+    const ch = chars[pos];
+    if (ch === ' ' || ch === '\t') {
       const normalizedSpace = ' ';
-      const prev = rawSegments[rawSegments.length - 1];
-      if (prev && prev.isEmbedded) {
-        const matchedCand = embeddedCandidates.find((c) => c.entry.pdfFont === prev.font);
+      if (prevRun && prevRun.isEmbedded) {
+        const matchedCand = embeddedCandidates.find((c) => c.entry.pdfFont === prevRun.font);
         if (matchedCand && canEmbeddedFontEncode(matchedCand.entry, normalizedSpace)) {
-          rawSegments.push({ text: normalizedSpace, font: prev.font, isEmbedded: true });
-          idx += 1;
-          continue;
+          return {
+            consumed: 1,
+            run: { text: normalizedSpace, font: prevRun.font, isEmbedded: true },
+          };
         }
       }
       const firstSupporting = embeddedCandidates.find((c) =>
         canEmbeddedFontEncode(c.entry, normalizedSpace)
       );
       if (firstSupporting) {
-        rawSegments.push({
-          text: normalizedSpace,
-          font: firstSupporting.entry.pdfFont,
-          isEmbedded: true,
-        });
-      } else if (embeddedCandidates.length > 0) {
-        const fbSpace = await encodeWithFallback(normalizedSpace);
-        rawSegments.push({
-          text: fbSpace.text,
-          font: fbSpace.font,
-          isEmbedded: false,
-          isSyntheticSpace: true,
-        });
-      } else {
-        const fbSpace = await encodeWithFallback(normalizedSpace);
-        rawSegments.push({
-          text: fbSpace.text,
-          font: fbSpace.font,
-          isEmbedded: false,
-        });
+        return {
+          consumed: 1,
+          run: { text: normalizedSpace, font: firstSupporting.entry.pdfFont, isEmbedded: true },
+        };
       }
-      idx += 1;
-      continue;
+      const fbSpace = await encodeWithFallback(normalizedSpace);
+      return {
+        consumed: 1,
+        run: {
+          text: fbSpace.text,
+          font: fbSpace.font,
+          isEmbedded: false,
+          isSyntheticSpace: fbSpace.isSyntheticSpace,
+        },
+      };
     }
-
-    let matched = false;
 
     // 1. Preferisci la codifica Unicode diretta nel font originale incorporato (o suoi subset fratelli)
     for (const cand of embeddedCandidates) {
       if (canEmbeddedFontEncode(cand.entry, ch)) {
-        rawSegments.push({ text: ch, font: cand.entry.pdfFont, isEmbedded: true });
-        idx += 1;
-        matched = true;
-        break;
+        return {
+          consumed: 1,
+          run: { text: ch, font: cand.entry.pdfFont, isEmbedded: true },
+        };
       }
     }
-    if (matched) continue;
 
     // 2. Se assente in Unicode diretto, verifica eventuali legature (3/2 char) o glifi PUA nella mappa del subset
     for (const cand of embeddedCandidates) {
       if (!cand.glyphMap) continue;
       for (const len of [3, 2]) {
-        if (idx + len <= chars.length) {
-          const seq = chars.slice(idx, idx + len).join('');
+        if (pos + len <= chars.length) {
+          const seq = chars.slice(pos, pos + len).join('');
           if (!/\s/.test(seq)) {
             const mapped = cand.glyphMap.get(seq) ?? cand.glyphMap.get(seq.normalize('NFC'));
             if (mapped && canEmbeddedFontEncode(cand.entry, mapped)) {
-              rawSegments.push({ text: mapped, font: cand.entry.pdfFont, isEmbedded: true });
-              idx += len;
-              matched = true;
-              break;
+              return {
+                consumed: len,
+                run: { text: mapped, font: cand.entry.pdfFont, isEmbedded: true },
+              };
             }
           }
         }
       }
-      if (matched) break;
 
       const mappedChar = cand.glyphMap.get(ch) ?? cand.glyphMap.get(ch.normalize('NFC'));
       if (mappedChar && canEmbeddedFontEncode(cand.entry, mappedChar)) {
-        rawSegments.push({ text: mappedChar, font: cand.entry.pdfFont, isEmbedded: true });
-        idx += 1;
-        matched = true;
-        break;
+        return {
+          consumed: 1,
+          run: { text: mappedChar, font: cand.entry.pdfFont, isEmbedded: true },
+        };
       }
     }
-    if (matched) continue;
 
     // 3. Fallback intelligente per carattere non presente nel subset del PDF originale
     const fb = await encodeWithFallback(ch);
-    rawSegments.push({
-      text: fb.text,
-      font: fb.font,
-      isEmbedded: false,
-      isSyntheticSpace: fb.isSyntheticSpace,
-    });
-    idx += 1;
+    return {
+      consumed: 1,
+      usedFallbackBasic: /[A-Za-z0-9\u00C0-\u024F]/.test(ch),
+      run: {
+        text: fb.text,
+        font: fb.font,
+        isEmbedded: false,
+        isSyntheticSpace: fb.isSyntheticSpace,
+      },
+    };
+  };
+
+  const rawSegments: PdfExportTextRun[] = [];
+  const rawTokens = line.match(/\s+|\S+/g) ?? [line];
+  for (const tok of rawTokens) {
+    const tChars = Array.from(tok);
+    const tokenRuns: PdfExportTextRun[] = [];
+    let tIdx = 0;
+    let hasFallbackBasic = false;
+    let hasEmbedded = false;
+    while (tIdx < tChars.length) {
+      const prevTokRun =
+        tokenRuns[tokenRuns.length - 1] ?? rawSegments[rawSegments.length - 1];
+      const res = await resolveSingleChar(tChars, tIdx, prevTokRun);
+      if (res.usedFallbackBasic) hasFallbackBasic = true;
+      if (res.run.isEmbedded) hasEmbedded = true;
+      tokenRuns.push(res.run);
+      tIdx += res.consumed;
+    }
+
+    if (isEditedBlock && hasFallbackBasic && hasEmbedded && !/^\s+$/.test(tok)) {
+      for (const ch of tChars) {
+        const fb = await encodeWithFallback(ch);
+        rawSegments.push({
+          text: fb.text,
+          font: fb.font,
+          isEmbedded: false,
+          isSyntheticSpace: fb.isSyntheticSpace,
+        });
+      }
+    } else {
+      rawSegments.push(...tokenRuns);
+    }
   }
 
   // Unisci segmenti adiacenti con lo stesso font e tipo
@@ -2120,7 +2257,7 @@ async function reconstructEditedPdfPageIntoDoc(params: {
   const pageAngleDeg = (Math.atan2(inv[1], inv[0]) * 180) / Math.PI;
 
   const isBlockMoved = (b: TextBlock) =>
-    Math.abs(b.x - b.maskRect.x) > 0.25 || Math.abs(b.y - b.maskRect.y) > 0.25;
+    Math.abs(b.x - b.maskRect.x) > 0.05 || Math.abs(b.y - b.maskRect.y) > 0.05;
 
   const isBlockEditedOrMoved = (b: TextBlock) =>
     b.isModified || b.source === 'added' || b.text !== b.originalText || isBlockMoved(b);
@@ -2136,9 +2273,10 @@ async function reconstructEditedPdfPageIntoDoc(params: {
   const needsColorSampling = pageModel.blocks.some(
     (b) =>
       !b.isDeleted &&
-      b.source !== 'added' &&
-      (isBlockEditedOrMoved(b) || b.isDeleted) &&
-      b.color.toLowerCase() === '#0f172a'
+      (isBlockMoved(b) ||
+        (b.source !== 'added' &&
+          (isBlockEditedOrMoved(b) || b.isDeleted) &&
+          b.color.toLowerCase() === '#0f172a'))
   );
 
   // Campionamento/idratazione ausiliaria solo su canvas temporaneo (MAI incorporato nel PDF esportato)
@@ -2158,13 +2296,52 @@ async function reconstructEditedPdfPageIntoDoc(params: {
         sCtx.fillRect(0, 0, scratchCanvas.width, scratchCanvas.height);
         await pdfJsPage.render({ canvasContext: sCtx, viewport: scratchVp, canvas: scratchCanvas }).promise;
         if (needsImageHydration && effectiveImages) {
+          let hydrationTextlessCanvas: HTMLCanvasElement | null = null;
+          const needsCleanTextlessForHydration =
+            pageModel.hasNativeText &&
+            effectiveImages.some(
+              (img) =>
+                !img.isDeleted &&
+                img.isModified &&
+                !img.imageDataUrl &&
+                (!img.pdfObjId || img.kind === 'mask' || img.isSegmentedSubImage)
+            );
+          if (needsCleanTextlessForHydration) {
+            try {
+              const tlDoc = await getSessionTextlessDoc(fontSession);
+              if (tlDoc) {
+                const tlPage = await tlDoc.getPage(pageModel.originalPageIndex + 1);
+                const tlCanvas = document.createElement('canvas');
+                tlCanvas.width = scratchCanvas.width;
+                tlCanvas.height = scratchCanvas.height;
+                const tlCtx = tlCanvas.getContext('2d', { willReadFrequently: true });
+                if (tlCtx) {
+                  tlCtx.fillStyle = '#ffffff';
+                  tlCtx.fillRect(0, 0, tlCanvas.width, tlCanvas.height);
+                  await tlPage.render({
+                    canvasContext: tlCtx,
+                    viewport: scratchVp,
+                    canvas: tlCanvas,
+                    annotationMode: 0,
+                  }).promise;
+                  hydrationTextlessCanvas = tlCanvas;
+                }
+              }
+            } catch {
+              hydrationTextlessCanvas = null;
+            }
+          }
           const patches = extractMissingPageImages(
             pdfJsPage,
             pageModel,
             scratchCanvas,
             scratchScale,
-            null
+            hydrationTextlessCanvas
           );
+          if (hydrationTextlessCanvas) {
+            hydrationTextlessCanvas.width = 0;
+            hydrationTextlessCanvas.height = 0;
+          }
           if (patches) {
             effectiveImages = effectiveImages.map((img) => {
               const p = patches[img.id];
@@ -2530,18 +2707,131 @@ async function reconstructEditedPdfPageIntoDoc(params: {
         scratchScale
       ).textColor;
     }
-    if (liftedIds.has(block.id)) {
+    const blockWasMoved = isBlockMoved(block);
+    if (liftedIds.has(block.id) || blockWasMoved) {
+      const sampleRect = blockWasMoved
+        ? {
+            x: block.x,
+            y: block.y,
+            width: Math.max(8, block.width),
+            height: Math.max(8, block.height),
+          }
+        : block.maskRect;
       const targetBg = scratchCanvas
-        ? sampleBackgroundColorFromCanvas(scratchCanvas, block.maskRect, scratchScale)
+        ? sampleBackgroundColorFromCanvas(scratchCanvas, sampleRect, scratchScale)
         : block.backgroundColor || '#ffffff';
       effectiveColor = ensureReadableTextColor(effectiveColor, targetBg);
+    }
+
+    const lines = block.text.split('\n');
+    const resolvedLinesRuns = await Promise.all(
+      lines.map((rawLine) =>
+        rawLine ? resolvePdfLineRuns(fontSession, block, rawLine) : Promise.resolve([])
+      )
+    );
+
+    const hasSyntheticUnencodable = resolvedLinesRuns.some((runs) =>
+      runs.some((r) => Boolean(r.isSyntheticSpace))
+    );
+
+    // Fallback vettoriale trasparente per blocchi nativi Type3 / font simbolo custom non ricodificabili quando spostati
+    if (
+      block.source === 'native' &&
+      block.text === block.originalText &&
+      blockWasMoved &&
+      hasSyntheticUnencodable
+    ) {
+      let drewVectorGlyphImage = false;
+      try {
+        const toDoc = await getSessionTextOnlyDoc(fontSession);
+        if (toDoc) {
+          const toPage = await toDoc.getPage(pageModel.originalPageIndex + 1);
+          const baseVp = toPage.getViewport({ scale: 1, rotation: totalRotation });
+          const hiScale = computeSafeRenderScale(baseVp.width, baseVp.height, 288);
+          const toVp = toPage.getViewport({ scale: hiScale, rotation: totalRotation });
+          const fullCanvas = document.createElement('canvas');
+          fullCanvas.width = Math.max(1, Math.round(toVp.width));
+          fullCanvas.height = Math.max(1, Math.round(toVp.height));
+          const fullCtx = fullCanvas.getContext('2d', { willReadFrequently: true });
+          if (fullCtx) {
+            fullCtx.clearRect(0, 0, fullCanvas.width, fullCanvas.height);
+            await toPage.render({
+              canvasContext: fullCtx,
+              viewport: toVp,
+              canvas: fullCanvas,
+              background: 'rgba(0,0,0,0)',
+              annotationMode: 0,
+            }).promise;
+            const padPt = 0.6;
+            const sx = Math.max(0, Math.floor((block.maskRect.x - padPt) * hiScale));
+            const sy = Math.max(0, Math.floor((block.maskRect.y - padPt) * hiScale));
+            const ex = Math.min(
+              fullCanvas.width,
+              Math.ceil((block.maskRect.x + block.maskRect.width + padPt) * hiScale)
+            );
+            const ey = Math.min(
+              fullCanvas.height,
+              Math.ceil((block.maskRect.y + block.maskRect.height + padPt) * hiScale)
+            );
+            const sw = ex - sx;
+            const sh = ey - sy;
+            if (sw > 1 && sh > 1) {
+              const cropCanvas = document.createElement('canvas');
+              cropCanvas.width = sw;
+              cropCanvas.height = sh;
+              const cropCtx = cropCanvas.getContext('2d');
+              if (cropCtx) {
+                cropCtx.clearRect(0, 0, sw, sh);
+                cropCtx.drawImage(fullCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
+                const pngBytes = await canvasToUint8Array(cropCanvas, 'image/png');
+                const embeddedGlyphPng = await outDoc.embedPng(pngBytes);
+                const destRect = {
+                  x: block.x - padPt,
+                  y: block.y - padPt,
+                  width: block.maskRect.width + padPt * 2,
+                  height: block.maskRect.height + padPt * 2,
+                };
+                const [cxPdf, cyPdf] = applyAffineMatrix6(
+                  inv,
+                  destRect.x + destRect.width / 2,
+                  destRect.y + destRect.height / 2
+                );
+                const pdfScaleX = Math.hypot(inv[0], inv[1]) || 1;
+                const pdfScaleY = Math.hypot(inv[2], inv[3]) || 1;
+                const drawW = destRect.width * pdfScaleX;
+                const drawH = destRect.height * pdfScaleY;
+                const theta = (pageAngleDeg * Math.PI) / 180;
+                const dx = (drawW / 2) * Math.cos(theta) - (drawH / 2) * Math.sin(theta);
+                const dy = (drawW / 2) * Math.sin(theta) + (drawH / 2) * Math.cos(theta);
+                copiedPage.drawImage(embeddedGlyphPng, {
+                  x: cxPdf - dx,
+                  y: cyPdf - dy,
+                  width: drawW,
+                  height: drawH,
+                  ...(Math.abs(pageAngleDeg) > 0.01 ? { rotate: degrees(pageAngleDeg) } : {}),
+                });
+                drewVectorGlyphImage = true;
+              }
+              cropCanvas.width = 0;
+              cropCanvas.height = 0;
+            }
+          }
+          fullCanvas.width = 0;
+          fullCanvas.height = 0;
+        }
+      } catch {
+        drewVectorGlyphImage = false;
+      }
+      if (drewVectorGlyphImage) {
+        continue;
+      }
     }
 
     const pdfColor = parseHexToPdfRgb(effectiveColor);
     const effectiveFontSize = block.exactFontSize ?? block.fontSize;
     const pdfFontSize = Math.max(1, effectiveFontSize * unitScale);
     const lineHeightEd = effectiveFontSize * 1.18;
-    const orient = getBlockOrientationMeta(block.id);
+    const orient = getEffectiveBlockOrientation(block);
     const ux = orient?.ux ?? 1;
     const uy = orient?.uy ?? 0;
     const anchorEdX = orient ? block.x + orient.dxFromBoxX : block.x;
@@ -2553,16 +2843,17 @@ async function reconstructEditedPdfPageIntoDoc(params: {
     const pdfTextAngleDeg = orient
       ? (Math.atan2(inv[1] * ux + inv[3] * uy, inv[0] * ux + inv[2] * uy) * 180) / Math.PI
       : pageAngleDeg;
+    const calSpanW = block.maskRect.width > 4 ? block.maskRect.width : block.width;
+    const calSpanH = block.maskRect.height > 4 ? block.maskRect.height : block.height;
     const orientedSpanPt = orient
-      ? Math.hypot(block.width * ux, block.height * uy)
-      : block.width;
+      ? Math.hypot(calSpanW * ux, calSpanH * uy)
+      : calSpanW;
 
     const cal = computeBlockTypographyCalibration(block, orientedSpanPt);
     const spaceAdjustPdf = cal.spaceAdjustPt * unitScale;
     const letterSpacingPdf = cal.letterSpacingPt * unitScale;
     const calMetricScaleX = cal.metricScaleX;
 
-    const lines = block.text.split('\n');
     const baseScaleX = block.fontScaleX ?? 1;
 
     const safeMeasureRunWidth = (font: PDFFont, text: string): number => {
@@ -2577,7 +2868,7 @@ async function reconstructEditedPdfPageIntoDoc(params: {
       const rawLine = lines[idx];
       if (!rawLine) continue;
 
-      const runs = await resolvePdfLineRuns(fontSession, block, rawLine);
+      const runs = resolvedLinesRuns[idx] ?? [];
       if (runs.length === 0) continue;
 
       const allEmbedded = runs.every((r) => r.isEmbedded);
@@ -2609,7 +2900,7 @@ async function reconstructEditedPdfPageIntoDoc(params: {
       if (!allEmbedded) {
         // Quando si ricorre a un font di fallback, calibra la larghezza rispetto alla preview Canvas
         // (inclusa la calibrazione invariante spazio/tracking) per preservare l'ingombro orizzontale
-        const previewWidthEd = measurePreviewLineAdvancePt(block, rawLine);
+        const previewWidthEd = measurePreviewLineAdvancePt(block, rawLine, orientedSpanPt);
         if (previewWidthEd !== null && previewWidthEd > 1 && naturalWithSpacingPdfW > 1) {
           const targetPreviewPdfW = previewWidthEd * unitScale;
           const fitRatio = targetPreviewPdfW / naturalWithSpacingPdfW;
@@ -2696,9 +2987,8 @@ async function reconstructEditedPdfPageIntoDoc(params: {
           const runChars = Array.from(run.text);
           for (const ch of runChars) {
             if (ch === ' ') {
-              const spW =
-                safeMeasureRunWidth(run.font, ' ') + spaceAdjustPdf + letterSpacingPdf;
-              cursorEdX += (spW * effectiveScaleX) / unitScale;
+              await drawSegment(' ', run.font);
+              cursorEdX += ((spaceAdjustPdf + letterSpacingPdf) * effectiveScaleX) / unitScale;
             } else {
               await drawSegment(ch, run.font);
               cursorEdX += (letterSpacingPdf * effectiveScaleX) / unitScale;
@@ -2706,14 +2996,14 @@ async function reconstructEditedPdfPageIntoDoc(params: {
           }
         } else if (hasSpaceAdjust && run.text.includes(' ')) {
           const parts = run.text.split(' ');
-          const baseSpaceW = safeMeasureRunWidth(run.font, ' ');
           for (let pIdx = 0; pIdx < parts.length; pIdx++) {
             const part = parts[pIdx];
             if (part) {
               await drawSegment(part, run.font);
             }
             if (pIdx < parts.length - 1) {
-              cursorEdX += ((baseSpaceW + spaceAdjustPdf) * effectiveScaleX) / unitScale;
+              await drawSegment(' ', run.font);
+              cursorEdX += (spaceAdjustPdf * effectiveScaleX) / unitScale;
             }
           }
         } else {
@@ -2766,18 +3056,63 @@ export async function exportDocument(params: {
   // parse any lazy-pending selected pages on the fly.
   const effectivePages = [...pages];
   const pendingSelected = selectedIndices.filter((idx) => effectivePages[idx]?.isLazyPending);
+  const rotateRectCW90 = (
+    rect: { x: number; y: number; width: number; height: number },
+    oldPageHeight: number
+  ) => ({
+    x: oldPageHeight - (rect.y + rect.height),
+    y: rect.x,
+    width: rect.height,
+    height: rect.width,
+  });
+
   if (pendingSelected.length > 0) {
     onProgress?.(4, 'Finalizzazione analisi pagine selezionate...');
     const hydrated = await Promise.all(
       pendingSelected.map(async (idx) => {
         const p = effectivePages[idx];
-        const parsed = await parsePdfPageModel(pdfDoc, p.originalPageIndex + 1, p.id);
+        let rotatedParsed = await parsePdfPageModel(pdfDoc, p.originalPageIndex + 1, p.id);
+        const steps = (((p.extraRotation || 0) / 90) % 4 + 4) % 4;
+        for (let s = 0; s < steps; s++) {
+          const oldH = rotatedParsed.height;
+          rotatedParsed = {
+            ...rotatedParsed,
+            width: rotatedParsed.height,
+            height: rotatedParsed.width,
+            exactWidthPt: rotatedParsed.exactHeightPt,
+            exactHeightPt: rotatedParsed.exactWidthPt,
+            extraRotation: (rotatedParsed.extraRotation + 90) % 360,
+            blocks: rotatedParsed.blocks.map((b) => {
+              const nextOrient = rotateBlockOrientation90CWOnBlock(b, b.height);
+              const rotBox = rotateRectCW90(
+                { x: b.x, y: b.y, width: b.width, height: b.height },
+                oldH
+              );
+              const effFontSz = b.exactFontSize ?? b.fontSize;
+              return {
+                ...b,
+                ...rotBox,
+                orientation: nextOrient,
+                baselineY: rotBox.y + Math.min(rotBox.height, effFontSz * 0.82),
+                maskRect: rotateRectCW90(b.maskRect, oldH),
+              };
+            }),
+            images: rotatedParsed.images?.map((img) => ({
+              ...img,
+              ...rotateRectCW90(img, oldH),
+              originalRect: img.originalRect
+                ? rotateRectCW90(img.originalRect, oldH)
+                : undefined,
+              extraRotation: ((img.extraRotation ?? 0) + 90) % 360,
+            })),
+          };
+        }
         return {
           idx,
           page: {
-            ...parsed,
-            extraRotation: p.extraRotation,
-            blocks: p.blocks.length > 0 ? [...parsed.blocks, ...p.blocks] : parsed.blocks,
+            ...rotatedParsed,
+            blocks:
+              p.blocks.length > 0 ? [...rotatedParsed.blocks, ...p.blocks] : rotatedParsed.blocks,
           },
         };
       })
@@ -2881,8 +3216,8 @@ export async function exportDocument(params: {
               b.isDeleted ||
               b.source === 'added' ||
               b.text !== b.originalText ||
-              Math.abs(b.x - b.maskRect.x) > 0.25 ||
-              Math.abs(b.y - b.maskRect.y) > 0.25
+              Math.abs(b.x - b.maskRect.x) > 0.05 ||
+              Math.abs(b.y - b.maskRect.y) > 0.05
           ) || Boolean(p.images?.some((img) => img.isModified || img.isDeleted));
 
         const hasAnyEditsOrRedactions = exportedModels.some(isPageEdited);
@@ -2936,7 +3271,7 @@ export async function exportDocument(params: {
 
         const origPerPageBytes = originalPdfBytes.length / Math.max(1, pdfDoc.numPages);
         const perEditedPageBudget = Math.max(36 * 1024, Math.round(origPerPageBytes * 0.94));
-        const fontSession = createPdfExportFontSession(outDoc);
+        const fontSession = createPdfExportFontSession(outDoc, originalPdfBytes);
 
         let removedOperatorsCount = 0;
         let removedFontsCount = 0;

@@ -1,5 +1,10 @@
 import type { PdfImageRegion, PdfPageModel, TextBlock } from '../types/pdf';
-import { cropCanvasRegionToDataUrl, sampleMedianBorderBackground } from './pdfImageExtractor';
+import {
+  buildCutoutImageDataUrlFromCanvas,
+  createImageRegionErasePatchCanvas,
+  cropCanvasRegionToDataUrl,
+  sampleMedianBorderBackground,
+} from './pdfImageExtractor';
 import { generateId } from './pdfLoader';
 
 interface Box {
@@ -19,7 +24,7 @@ interface RawComponent {
   chromaticCount: number;
 }
 
-const MAX_ANALYSIS_DIM = 1360;
+const MAX_ANALYSIS_DIM = 1680;
 
 /**
  * Determines whether a page has monolithic/composite/strip images or zero detected XObjects
@@ -460,6 +465,56 @@ export function segmentVisualImagesFromCanvas(params: {
     }
   }
 
+  // Suppress full-width subtle horizontal background tint stripes (e.g. alternating white / light-blue-gray flyer bands)
+  // while keeping real illustrations, photos, and text sitting ON those stripes intact in rawFg.
+  const stripeSampleStep = Math.max(1, Math.floor(gridW / 160));
+  for (let y = 0; y < gridH; y++) {
+    const rowOff = y * gridW;
+    const bins = new Map<string, { rSum: number; gSum: number; bSum: number; count: number }>();
+    let totalSamples = 0;
+    for (let x = edgeMargin; x < gridW - edgeMargin; x += stripeSampleStep) {
+      const idx = (rowOff + x) * 4;
+      const key = `${imgData[idx] >> 3},${imgData[idx + 1] >> 3},${imgData[idx + 2] >> 3}`;
+      let entry = bins.get(key);
+      if (!entry) {
+        entry = { rSum: 0, gSum: 0, bSum: 0, count: 0 };
+        bins.set(key, entry);
+      }
+      entry.rSum += imgData[idx];
+      entry.gSum += imgData[idx + 1];
+      entry.bSum += imgData[idx + 2];
+      entry.count++;
+      totalSamples++;
+    }
+    let best: { rSum: number; gSum: number; bSum: number; count: number } | null = null;
+    for (const entry of bins.values()) {
+      if (!best || entry.count > best.count) best = entry;
+    }
+    if (!best || totalSamples < 12 || best.count / totalSamples < 0.52) continue;
+    const sr = Math.round(best.rSum / best.count);
+    const sg = Math.round(best.gSum / best.count);
+    const sb = Math.round(best.bSum / best.count);
+    const sLum = 0.299 * sr + 0.587 * sg + 0.114 * sb;
+    const sSat = Math.max(sr, sg, sb) - Math.min(sr, sg, sb);
+    const distFromPageBg = Math.abs(sr - bgR) + Math.abs(sg - bgG) + Math.abs(sb - bgB);
+    // Only clear gentle light-tinted alternating stripes (not bold colored header waves!)
+    if (distFromPageBg > 4 && distFromPageBg <= 72 && sLum >= 205 && sSat <= 32) {
+      const bandTol = Math.min(34, Math.max(18, Math.round(16 + noiseStd * 1.4)));
+      for (let x = 0; x < gridW; x++) {
+        const p = rowOff + x;
+        if (!rawFg[p]) continue;
+        const idx = p * 4;
+        const dBand =
+          Math.abs(imgData[idx] - sr) +
+          Math.abs(imgData[idx + 1] - sg) +
+          Math.abs(imgData[idx + 2] - sb);
+        if (dBand <= bandTol) {
+          rawFg[p] = 0;
+        }
+      }
+    }
+  }
+
   // Suppress standalone text blocks sitting on paper background (keeping text embedded inside colorful/shaded photos intact)
   const ptToGridX = gridW / pageWidth;
   const ptToGridY = gridH / pageHeight;
@@ -468,10 +523,20 @@ export function segmentVisualImagesFromCanvas(params: {
   );
 
   for (const blk of activeTextBlocks) {
-    const gx0 = Math.max(0, Math.floor((blk.x - 0.6) * ptToGridX));
-    const gy0 = Math.max(0, Math.floor((blk.y - 0.6) * ptToGridY));
-    const gx1 = Math.min(gridW - 1, Math.ceil((blk.x + blk.width + 0.6) * ptToGridX));
-    const gy1 = Math.min(gridH - 1, Math.ceil((blk.y + blk.height + 0.6) * ptToGridY));
+    const ux0 = Math.min(blk.x, blk.maskRect?.x ?? blk.x);
+    const uy0 = Math.min(blk.y, blk.maskRect?.y ?? blk.y);
+    const ux1 = Math.max(
+      blk.x + blk.width,
+      (blk.maskRect?.x ?? blk.x) + (blk.maskRect?.width ?? blk.width)
+    );
+    const uy1 = Math.max(
+      blk.y + blk.height,
+      (blk.maskRect?.y ?? blk.y) + (blk.maskRect?.height ?? blk.height)
+    );
+    const gx0 = Math.max(0, Math.floor((ux0 - 0.8) * ptToGridX));
+    const gy0 = Math.max(0, Math.floor((uy0 - 0.8) * ptToGridY));
+    const gx1 = Math.min(gridW - 1, Math.ceil((ux1 + 0.8) * ptToGridX));
+    const gy1 = Math.min(gridH - 1, Math.ceil((uy1 + 0.8) * ptToGridY));
     if (gx1 <= gx0 || gy1 <= gy0) continue;
 
     // Sample a margin ring 3-6pt outside the text block to verify whether it sits on blank paper/CAD grid or inside a photo
@@ -500,10 +565,9 @@ export function segmentVisualImagesFromCanvas(params: {
     }
 
     const bgRatio = ringTotal > 0 ? ringBgCount / ringTotal : 1;
-    // Nei disegni AutoCAD il testo dentro tabelle/cartigli confina con linee sottili (bgRatio tra 0.34 e 0.56)
-    // ma con pochissima varianza cromatica (niente sfondo fotografico continuo)
+    // Nei disegni AutoCAD e intestazioni tabellari il testo confina con linee sottili o bande uniformi
     const isCadPaperOrGridRing =
-      bgRatio >= 0.56 || (bgRatio >= 0.34 && ringFgColors.size <= 4);
+      bgRatio >= 0.54 || (bgRatio >= 0.28 && ringFgColors.size <= 5);
 
     if (isCadPaperOrGridRing) {
       let innerFg = 0;
@@ -923,9 +987,11 @@ export function segmentVisualImagesFromCanvas(params: {
 
       const interiorRatio = interiorFg / Math.max(1, comp.rawFgCount);
       let colSlices = 0;
+      let activeCols = 0;
       let inColSlice = false;
       for (let lx = 0; lx < rawWGrid; lx++) {
         if (colHasFg[lx]) {
+          activeCols++;
           if (!inColSlice) {
             colSlices++;
             inColSlice = true;
@@ -935,9 +1001,11 @@ export function segmentVisualImagesFromCanvas(params: {
         }
       }
       let rowSlices = 0;
+      let activeRows = 0;
       let inRowSlice = false;
       for (let ly = 0; ly < rawHGrid; ly++) {
         if (rowHasFg[ly]) {
+          activeRows++;
           if (!inRowSlice) {
             rowSlices++;
             inRowSlice = true;
@@ -946,6 +1014,8 @@ export function segmentVisualImagesFromCanvas(params: {
           inRowSlice = false;
         }
       }
+      const activeColRatio = activeCols / Math.max(1, rawWGrid);
+      const activeRowRatio = activeRows / Math.max(1, rawHGrid);
 
       const isOpenThinWireframe = interiorRatio < 0.24 && distinctColorBins.size <= 3;
       const isTextMixedWireframe =
@@ -968,11 +1038,103 @@ export function segmentVisualImagesFromCanvas(params: {
         rawBoxDensity < 0.16 &&
         chromaticDensity < 0.08;
 
+      // Reject outlined, hollow, or baseline-connected monochrome glyph lines (e.g. TITOLO_OUTLINED)
+      let isOutlinedMonochromeGlyphLine = false;
+      if (
+        distinctColorBins.size <= 4 &&
+        chromaticDensity < 0.08 &&
+        rawBoxDensity >= 0.05 &&
+        rawBoxDensity <= 0.56 &&
+        interiorRatio < 0.48
+      ) {
+        if (
+          rawH <= 48 &&
+          rawW >= rawH * 1.6 &&
+          rowSlices <= 3
+        ) {
+          const midY0 = comp.rawMinY + Math.floor(rawHGrid * 0.22);
+          const midY1 = Math.max(midY0, comp.rawMinY + Math.ceil(rawHGrid * 0.76) - 1);
+          const midColHasFg = new Uint8Array(rawWGrid);
+          let peakRowRuns = 0;
+          let sumMidRowRuns = 0;
+          let sampledMidRows = 0;
+          let minRowRuns = Infinity;
+          let maxMidRowRuns = 0;
+          for (let gy = midY0; gy <= midY1; gy++) {
+            const rowOff = gy * gridW;
+            let runs = 0;
+            let inRun = false;
+            let longestRun = 0;
+            let curRun = 0;
+            for (let gx = comp.rawMinX; gx <= comp.rawMaxX; gx++) {
+              if (rawFg[rowOff + gx]) {
+                midColHasFg[gx - comp.rawMinX] = 1;
+                curRun++;
+                if (!inRun) {
+                  runs++;
+                  inRun = true;
+                }
+              } else {
+                if (curRun > longestRun) longestRun = curRun;
+                curRun = 0;
+                inRun = false;
+              }
+            }
+            if (curRun > longestRun) longestRun = curRun;
+            if (runs > 0) {
+              sampledMidRows++;
+              sumMidRowRuns += runs;
+              if (runs > peakRowRuns) peakRowRuns = runs;
+              if (runs < minRowRuns) minRowRuns = runs;
+              if (runs > maxMidRowRuns) maxMidRowRuns = runs;
+              if (longestRun >= rawWGrid * 0.78) {
+                sampledMidRows = -9999; // Solid horizontal frame/bar, not glyphs
+                break;
+              }
+            }
+          }
+          let midColSlices = 0;
+          let inMidSlice = false;
+          for (let lx = 0; lx < rawWGrid; lx++) {
+            if (midColHasFg[lx]) {
+              if (!inMidSlice) {
+                midColSlices++;
+                inMidSlice = true;
+              }
+            } else {
+              inMidSlice = false;
+            }
+          }
+          const avgMidRuns = sampledMidRows > 0 ? sumMidRowRuns / sampledMidRows : 0;
+          const runVariance = sampledMidRows > 0 ? maxMidRowRuns - minRowRuns : 0;
+          const expectedMinGlyphRuns = Math.max(4, Math.floor(rawW / Math.max(10, rawH * 1.15)));
+          const isBarcodeUniform = midColSlices >= 8 && runVariance <= 1 && interiorRatio >= 0.42;
+          if (
+            sampledMidRows > 0 &&
+            !isBarcodeUniform &&
+            ((colSlices >= 3 && activeColRatio < 0.84) ||
+              (midColSlices >= 3 && peakRowRuns >= expectedMinGlyphRuns && avgMidRuns >= 3.2))
+          ) {
+            isOutlinedMonochromeGlyphLine = true;
+          }
+        } else if (
+          rawW <= 48 &&
+          rawH >= rawW * 1.6 &&
+          rowSlices >= 3 &&
+          colSlices <= 3 &&
+          activeRowRatio < 0.84 &&
+          rawBoxDensity >= 0.08
+        ) {
+          isOutlinedMonochromeGlyphLine = true;
+        }
+      }
+
       if (
         isTextMixedWireframe ||
         isHorizShxTextCluster ||
         isVertShxTextCluster ||
-        isSparseCadWireframe
+        isSparseCadWireframe ||
+        isOutlinedMonochromeGlyphLine
       ) {
         continue;
       }
@@ -1266,20 +1428,74 @@ export function segmentVisualImagesFromCanvas(params: {
     if (alreadyCoveredByNative) continue;
 
     // Tighter padding for small icons/logos so neighboring graphics stay separated
-    const padPt = Math.min(seg.width, seg.height) < 28 ? 0.6 : 1.3;
+    const padPt = Math.min(seg.width, seg.height) < 28 ? 0.6 : 1.1;
     const rx = Math.max(0, Number((seg.x - padPt).toFixed(2)));
     const ry = Math.max(0, Number((seg.y - padPt).toFixed(2)));
     const rw = Math.min(pageWidth - rx, Number((seg.width + padPt * 2).toFixed(2)));
     const rh = Math.min(pageHeight - ry, Number((seg.height + padPt * 2).toFixed(2)));
     const rect = { x: rx, y: ry, width: rw, height: rh };
 
-    const imageDataUrl = cropCanvasRegionToDataUrl(cropSourceCanvas, rect, canvasScale);
+    const hasValidTextlessCrop = Boolean(
+      textlessCanvas && textlessCanvas.width > 0 && textlessCanvas.height > 0
+    );
+    const overlappingTextRects =
+      !hasValidTextlessCrop && activeTextBlocks.length > 0
+        ? activeTextBlocks
+            .map((b) => b.maskRect)
+            .filter((tr) => {
+              const ix0 = Math.max(rect.x, tr.x);
+              const iy0 = Math.max(rect.y, tr.y);
+              const ix1 = Math.min(rect.x + rect.width, tr.x + tr.width);
+              const iy1 = Math.min(rect.y + rect.height, tr.y + tr.height);
+              return ix1 > ix0 + 0.5 && iy1 > iy0 + 0.5;
+            })
+        : [];
+
+    let cleanCropSrc = cropSourceCanvas;
+    let tempCleanCanvas: HTMLCanvasElement | null = null;
+    if (overlappingTextRects.length > 0 && typeof document !== 'undefined') {
+      tempCleanCanvas = document.createElement('canvas');
+      tempCleanCanvas.width = cropSourceCanvas.width;
+      tempCleanCanvas.height = cropSourceCanvas.height;
+      const tCtx = tempCleanCanvas.getContext('2d');
+      if (tCtx) {
+        tCtx.drawImage(cropSourceCanvas, 0, 0);
+        for (const tr of overlappingTextRects) {
+          const patchErase = createImageRegionErasePatchCanvas(
+            cropSourceCanvas,
+            tr,
+            canvasScale,
+            overlappingTextRects.filter((other) => other !== tr)
+          );
+          if (patchErase) {
+            tCtx.drawImage(
+              patchErase.canvas,
+              patchErase.editorRect.x * canvasScale,
+              patchErase.editorRect.y * canvasScale,
+              patchErase.editorRect.width * canvasScale,
+              patchErase.editorRect.height * canvasScale
+            );
+            patchErase.canvas.width = 0;
+            patchErase.canvas.height = 0;
+          }
+        }
+        cleanCropSrc = tempCleanCanvas;
+      }
+    }
+
+    const imageDataUrl =
+      buildCutoutImageDataUrlFromCanvas(cleanCropSrc, rect, canvasScale) ??
+      cropCanvasRegionToDataUrl(cleanCropSrc, rect, canvasScale);
     const backgroundColor = sampleMedianBorderBackground(
-      cropSourceCanvas,
+      cleanCropSrc,
       rect,
       canvasScale,
       activeTextBlocks.map((b) => b.maskRect)
     );
+    if (tempCleanCanvas) {
+      tempCleanCanvas.width = 0;
+      tempCleanCanvas.height = 0;
+    }
 
     finalRegions.push({
       id: generateId('seg'),

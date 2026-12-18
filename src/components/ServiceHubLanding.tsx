@@ -6,6 +6,7 @@ import {
   ConvertiPdfIcon,
   EditaPdfIcon,
   HiPdfLogoIcon,
+  ModelliPdfIcon,
   SicurezzaPdfIcon,
   UnisciPdfIcon,
 } from './ServiceIcons';
@@ -34,14 +35,25 @@ const SUITE_SERVICES: ServiceItem[] = [
     title: 'Edita.PDF',
     subtitle: 'Modifica testo, OCR ed esporta',
     description:
-      'Seleziona o riscrivi blocchi di testo direttamente sulle pagine, applica il riconoscimento OCR sui documenti scansionati ed esporta nelle dimensioni originali.',
+      'Seleziona o riscrivi blocchi di testo direttamente sulle pagine, applica il riconoscimento manuale OCR/IMAGE quando serve ed esporta nelle dimensioni originali.',
     badgeStyle: 'bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300',
     dotStyle: 'bg-blue-600',
     Icon: EditaPdfIcon,
   },
   {
-    id: 'merge',
+    id: 'templates',
     stepLabel: 'Servizio 02',
+    title: 'Modelli.PDF',
+    subtitle: '30 PDF Master pronti e modificabili',
+    description:
+      'Scegli tra 30 modelli PDF Master in 9 categorie (atti legali, fatture, dichiarazioni, CV, lettere, disdette, planner e auguri) e personalizza ogni campo in Edita.PDF.',
+    badgeStyle: 'bg-violet-50 text-violet-700 dark:bg-violet-950/60 dark:text-violet-300',
+    dotStyle: 'bg-violet-600',
+    Icon: ModelliPdfIcon,
+  },
+  {
+    id: 'merge',
+    stepLabel: 'Servizio 03',
     title: 'Unisci.PDF',
     subtitle: 'Combina più documenti in un file',
     description:
@@ -52,7 +64,7 @@ const SUITE_SERVICES: ServiceItem[] = [
   },
   {
     id: 'compress',
-    stepLabel: 'Servizio 03',
+    stepLabel: 'Servizio 04',
     title: 'Comprimi.PDF',
     subtitle: 'Riduci il peso mantenendo la qualità',
     description:
@@ -63,7 +75,7 @@ const SUITE_SERVICES: ServiceItem[] = [
   },
   {
     id: 'convert',
-    stepLabel: 'Servizio 04',
+    stepLabel: 'Servizio 05',
     title: 'Converti.PDF',
     subtitle: 'Trasforma formati da e verso PDF',
     description:
@@ -74,7 +86,7 @@ const SUITE_SERVICES: ServiceItem[] = [
   },
   {
     id: 'security',
-    stepLabel: 'Servizio 05',
+    stepLabel: 'Servizio 06',
     title: 'Sicurezza.PDF',
     subtitle: 'Blocca, proteggi o sblocca PDF',
     description:
@@ -139,6 +151,45 @@ const ServiceInfographic: React.FC<{ service: ServiceItem; revealed: boolean }> 
             <div className="h-1 w-4/5 rounded-full bg-slate-200/80 dark:bg-slate-700 lg:h-1.5" />
             <div className="h-1 w-3/5 rounded-full bg-slate-200/70 dark:bg-slate-700/80 lg:h-1.5" />
           </div>
+        </div>
+        <div
+          style={{ transitionDelay: revealed ? '55ms' : '0ms' }}
+          className={`shrink-0 transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] ${iconMotion}`}
+        >
+          <Icon className={INFOGRAPHIC_ICON_CLASS} />
+        </div>
+      </div>
+    );
+  }
+
+  if (id === 'templates') {
+    return (
+      <div
+        className={`${INFOGRAPHIC_SHELL} transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] ${containerMotion}`}
+      >
+        <div
+          style={{ transitionDelay: revealed ? '30ms' : '0ms' }}
+          className={`${INFOGRAPHIC_INNER_CARD} flex-col gap-1.5 transition-[opacity,transform] duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] lg:gap-2 ${innerCardMotion}`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate text-[9.5px] font-semibold text-slate-500 dark:text-slate-400 lg:text-[10px]">
+              Fattura_Master.pdf
+            </span>
+            <span className="shrink-0 rounded bg-violet-50 px-1 py-0.5 font-mono text-[8.5px] font-semibold text-violet-700 dark:bg-violet-950/70 dark:text-violet-300 lg:px-1.5 lg:text-[9px]">
+              MASTER
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <div className="rounded border border-violet-200 bg-violet-50/70 px-1.5 py-1 text-[9px] font-semibold text-violet-800 dark:border-violet-800/70 dark:bg-violet-950/40 dark:text-violet-200">
+              Legale &amp; Fiscale
+            </div>
+            <div className="rounded border border-slate-200 bg-slate-50 px-1.5 py-1 text-[9px] font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              CV &amp; Planner
+            </div>
+          </div>
+          <span className="text-[9px] text-slate-500 dark:text-slate-400 lg:text-[10px]">
+            9 categorie modificabili in Edita.PDF
+          </span>
         </div>
         <div
           style={{ transitionDelay: revealed ? '55ms' : '0ms' }}
@@ -467,7 +518,7 @@ export const ServiceHubLanding: React.FC<ServiceHubLandingProps> = React.memo(({
         </header>
 
         {/* First Fold: Resume/Clear Actions + Headline + Service Cards Grid */}
-        <section className="mx-auto flex w-full max-w-5xl flex-1 flex-col items-center justify-center py-4 sm:py-6 lg:py-8">
+        <section className="mx-auto flex w-full max-w-6xl flex-1 flex-col items-center justify-center py-4 sm:py-6 lg:py-8">
           {(onResumeEditor || (activeServicesList.length > 0 && onClearService)) && (
             <div className="mb-4 flex flex-wrap items-center justify-center gap-2 sm:mb-5">
               {onResumeEditor && (
@@ -580,7 +631,7 @@ export const ServiceHubLanding: React.FC<ServiceHubLandingProps> = React.memo(({
           </h1>
         </div>
 
-        <div className="mx-auto flex w-full max-w-sm flex-wrap justify-center gap-2.5 sm:max-w-xl sm:gap-3.5 md:max-w-2xl md:gap-4 lg:grid lg:max-w-5xl lg:grid-cols-5 lg:gap-4">
+        <div className="mx-auto flex w-full max-w-sm flex-wrap justify-center gap-2.5 sm:max-w-xl sm:gap-3.5 md:max-w-2xl md:gap-4 lg:grid lg:max-w-6xl lg:grid-cols-3 lg:gap-4 xl:grid-cols-6">
           {SUITE_SERVICES.map(({ id, title, subtitle, Icon }, idx) => {
             const activeNote = activeServiceStatuses?.[id];
             return (
@@ -589,16 +640,16 @@ export const ServiceHubLanding: React.FC<ServiceHubLandingProps> = React.memo(({
                 type="button"
                 onClick={() => onSelectService(id)}
                 style={{ animationDelay: `${idx * 22}ms` }}
-                className={`animate-infographic-card group flex w-[calc(50%-0.3125rem)] max-w-[168px] cursor-pointer flex-col items-center justify-center rounded-xl border bg-white px-3 py-4 text-center shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-[0_12px_26px_-8px_rgba(15,23,42,0.09)] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 dark:bg-slate-800 dark:shadow-[0_1px_2px_rgba(0,0,0,0.3)] dark:hover:border-slate-600 dark:hover:bg-slate-800/95 dark:hover:shadow-[0_14px_28px_-8px_rgba(0,0,0,0.5)] dark:focus-visible:ring-offset-slate-900 sm:w-[calc(33.333%-0.6rem)] sm:max-w-[184px] sm:rounded-2xl sm:px-3.5 sm:py-5 md:w-[calc(33.333%-0.7rem)] md:max-w-[214px] md:px-4 md:py-5.5 lg:w-auto lg:max-w-none lg:px-5 lg:py-7 ${
+                className={`animate-infographic-card group flex w-[calc(50%-0.3125rem)] max-w-[168px] cursor-pointer flex-col items-center justify-center rounded-xl border bg-white px-3 py-4 text-center shadow-[0_1px_2px_rgba(15,23,42,0.03)] transition-all duration-150 hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-[0_12px_26px_-8px_rgba(15,23,42,0.09)] active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-2 dark:bg-slate-800 dark:shadow-[0_1px_2px_rgba(0,0,0,0.3)] dark:hover:border-slate-600 dark:hover:bg-slate-800/95 dark:hover:shadow-[0_14px_28px_-8px_rgba(0,0,0,0.5)] dark:focus-visible:ring-offset-slate-900 sm:w-[calc(33.333%-0.6rem)] sm:max-w-[184px] sm:rounded-2xl sm:px-3.5 sm:py-5 md:w-[calc(33.333%-0.7rem)] md:max-w-[214px] md:px-4 md:py-5.5 lg:w-auto lg:max-w-none lg:px-4 lg:py-6 xl:px-3.5 xl:py-6 ${
                   activeNote
                     ? 'border-blue-300/90 ring-1 ring-blue-500/15 dark:border-blue-700/80 dark:ring-blue-500/20'
                     : 'border-slate-200/90 dark:border-slate-700/90'
                 }`}
               >
                 <div className="mb-2 flex items-center justify-center transition-transform duration-150 group-hover:scale-105 sm:mb-3 lg:mb-4">
-                  <Icon className="h-10 w-10 sm:h-11 sm:w-11 md:h-12 md:w-12 lg:h-14 lg:w-14" />
+                  <Icon className="h-10 w-10 sm:h-11 sm:w-11 md:h-12 md:w-12 lg:h-13 lg:w-13" />
                 </div>
-                <span className="font-display text-[15px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 sm:text-base md:text-[17px] lg:text-lg whitespace-nowrap">
+                <span className="font-display text-[15px] font-semibold tracking-tight text-slate-900 dark:text-slate-100 sm:text-base md:text-[17px] lg:text-[17px] whitespace-nowrap">
                   {title}
                 </span>
                 <span className="mt-1 hidden text-[11px] leading-snug text-slate-500 dark:text-slate-400 sm:block lg:text-xs">
@@ -658,7 +709,7 @@ export const ServiceHubLanding: React.FC<ServiceHubLandingProps> = React.memo(({
                   </h3>
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400 sm:text-xs">
-                  Riconoscimento automatico dei blocchi di testo (anche da scansioni con OCR) per correggere o riscrivere mantenendo stile, dimensioni e font originali.
+                  Selezione diretta del testo nativo e pulsante manuale OCR/IMAGE su richiesta per scansioni e immagini, preservando stile e font originali.
                 </p>
               </li>
 
@@ -696,11 +747,11 @@ export const ServiceHubLanding: React.FC<ServiceHubLandingProps> = React.memo(({
                     04.
                   </span>
                   <h3 className="font-display text-xs font-semibold tracking-tight text-slate-900 dark:text-slate-100 sm:text-sm">
-                    Switch rapido tra servizi con il file attivo
+                    Modelli Master &amp; Switch rapido
                   </h3>
                 </div>
                 <p className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400 sm:text-xs">
-                  Passaggio immediato da un servizio all&apos;altro (Edita, Unisci, Comprimi, Converti, Sicurezza) portando sempre con te il file attivo.
+                  Parti da PDF Master già impostati con Modelli.PDF e passa liberamente tra Edita, Unisci, Comprimi, Converti e Sicurezza.
                 </p>
               </li>
             </ol>

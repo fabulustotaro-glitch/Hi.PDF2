@@ -1,4 +1,4 @@
-import { HelpCircle, Image as ImageIcon, Loader2, Maximize2, ScanText, ZoomIn, ZoomOut } from 'lucide-react';
+import { HelpCircle, Loader2, Maximize2, ScanText, ZoomIn, ZoomOut } from 'lucide-react';
 import React from 'react';
 
 interface ZoomFloatingDockProps {
@@ -12,8 +12,7 @@ interface ZoomFloatingDockProps {
   onZoomIn: () => void;
   onFitZoom: () => void;
   onResetZoom100: () => void;
-  onRunOcr: () => void;
-  onSegmentImages?: () => void;
+  onRunOcrAndImages: () => void;
   onOpenTutorial?: () => void;
 }
 
@@ -28,15 +27,16 @@ export const ZoomFloatingDock: React.FC<ZoomFloatingDockProps> = React.memo(({
   onZoomIn,
   onFitZoom,
   onResetZoom100,
-  onRunOcr,
-  onSegmentImages,
+  onRunOcrAndImages,
   onOpenTutorial,
 }) => {
+  const isScanning = isRunningOcr || isAnalyzingImages;
+
   return (
     <div className="pointer-events-none absolute inset-x-0 bottom-2.5 z-30 flex max-w-full justify-center px-1.5 sm:bottom-4 sm:px-3">
       <div
         role="group"
-        aria-label="Controlli adattamento pagina, zoom, OCR e immagini"
+        aria-label="Controlli adattamento pagina, zoom e OCR/IMAGE"
         className="pointer-events-auto inline-flex w-fit max-w-full flex-wrap items-center justify-center gap-1 rounded-xl border border-slate-200 bg-white p-1 shadow-[0_10px_24px_-6px_rgba(15,23,42,0.34),0_2px_6px_rgba(15,23,42,0.14)] dark:border-slate-700 dark:bg-slate-800 dark:shadow-[0_12px_28px_-6px_rgba(0,0,0,0.58)] sm:flex-nowrap sm:gap-1 sm:p-1.5"
       >
         <span className="hidden shrink-0 border-r border-slate-200 pr-2.5 pl-1.5 font-mono text-[11px] font-semibold uppercase text-slate-500 tabular-nums dark:border-slate-700 dark:text-slate-400 sm:inline-flex">
@@ -93,43 +93,25 @@ export const ZoomFloatingDock: React.FC<ZoomFloatingDockProps> = React.memo(({
         <button
           type="button"
           data-tutorial-target="ocr-button"
-          disabled={isRunningOcr || isAnalyzingImages}
-          onClick={onRunOcr}
-          title="Riconoscimento ottico testo (OCR) sulla pagina attiva"
-          aria-label="Esegui OCR sulla pagina attiva"
-          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-gradient-to-b from-emerald-600 to-emerald-700 px-2 text-[10px] font-semibold uppercase tracking-wide text-white shadow-[0_1px_2px_rgba(5,150,105,0.34),inset_0_1px_0_rgba(255,255,255,0.22)] transition-colors duration-100 hover:from-emerald-500 hover:to-emerald-700 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-70 whitespace-nowrap sm:h-8 sm:gap-1.5 sm:px-3 sm:text-[11px]"
+          disabled={isScanning}
+          onClick={onRunOcrAndImages}
+          title="Esegui OCR del testo e riconoscimento immagini sulla pagina attiva"
+          aria-label="Esegui OCR e riconoscimento immagini sulla pagina attiva"
+          className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg bg-gradient-to-b from-emerald-600 to-emerald-700 px-2.5 text-[10px] font-semibold uppercase tracking-wide text-white shadow-[0_1px_2px_rgba(5,150,105,0.34),inset_0_1px_0_rgba(255,255,255,0.22)] transition-colors duration-100 hover:from-emerald-500 hover:to-emerald-700 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-70 whitespace-nowrap sm:h-8 sm:gap-1.5 sm:px-3 sm:text-[11px]"
         >
-          {isRunningOcr ? (
+          {isScanning ? (
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
           ) : (
             <ScanText className="h-3.5 w-3.5 shrink-0" />
           )}
           <span className="tabular-nums">
-            {isRunningOcr ? `OCR ${ocrProgress}%` : 'OCR'}
+            {isRunningOcr
+              ? `OCR/IMAGE ${ocrProgress}%`
+              : isAnalyzingImages
+                ? 'OCR/IMAGE...'
+                : 'OCR/IMAGE'}
           </span>
         </button>
-
-        {onSegmentImages && (
-          <button
-            type="button"
-            data-tutorial-target="images-button"
-            disabled={isAnalyzingImages || isRunningOcr}
-            onClick={onSegmentImages}
-            title="Separa e riconosci immagini presenti nel foglio attivo"
-            aria-label="Separa immagini nel foglio attivo"
-            className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-emerald-200/90 bg-emerald-50/85 px-2 text-[10px] font-semibold uppercase tracking-wide text-emerald-800 shadow-[0_1px_2px_rgba(5,150,105,0.08)] transition-colors duration-100 hover:border-emerald-300 hover:bg-emerald-100/90 active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-60 dark:border-emerald-800/80 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900/60 whitespace-nowrap sm:h-8 sm:gap-1.5 sm:px-2.5 sm:text-[11px]"
-          >
-            {isAnalyzingImages ? (
-              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            ) : (
-              <ImageIcon className="h-3.5 w-3.5 shrink-0" />
-            )}
-            <span className="sm:hidden">{isAnalyzingImages ? 'IMMAGINI...' : 'IMMAGINI'}</span>
-            <span className="hidden sm:inline">
-              {isAnalyzingImages ? 'ANALISI...' : 'SEPARA IMMAGINI'}
-            </span>
-          </button>
-        )}
 
         {onOpenTutorial && (
           <>

@@ -1796,37 +1796,78 @@ export function splitTextLineIntoFontRuns(block: TextBlock, lineText: string): F
     };
   };
 
-  const runs: FontTextRun[] = [];
-  let curKey: string | null = null;
-  let curStyle: Omit<FontTextRun, 'text'> | null = null;
-  let curText = '';
-
-  const chars = Array.from(normalizedLineText);
-  let idx = 0;
-  while (idx < chars.length) {
-    const ch = chars[idx];
-    const isWs = /\s/.test(ch);
-    const resolved: MatchResolution = isWs
-      ? resolveSpaceMatch(curKey)
-      : tryMatchAt(chars, idx);
-
-    if (curKey === null) {
-      curKey = resolved.key;
-      curStyle = resolved.style;
-      curText = resolved.emittedText;
-    } else if (resolved.key === curKey) {
-      curText += resolved.emittedText;
-    } else {
-      runs.push({ text: curText, ...curStyle! });
-      curKey = resolved.key;
-      curStyle = resolved.style;
-      curText = resolved.emittedText;
+  const isEditedBlock = block.text !== block.originalText || block.source === 'added';
+  const resolveTokenRuns = (token: string): FontTextRun[] => {
+    const tokenChars = Array.from(token);
+    if (tokenChars.length === 0) return [];
+    const resolvedItems: Array<{ text: string; key: string; style: Omit<FontTextRun, 'text'> }> = [];
+    let tIdx = 0;
+    let hasFallbackBasicChar = false;
+    let hasEmbeddedChar = false;
+    while (tIdx < tokenChars.length) {
+      const ch = tokenChars[tIdx];
+      const isWs = /\s/.test(ch);
+      const prevKey =
+        resolvedItems.length > 0 ? resolvedItems[resolvedItems.length - 1].key : null;
+      const res = isWs ? resolveSpaceMatch(prevKey) : tryMatchAt(tokenChars, tIdx);
+      if (res.key === 'fallback') {
+        if (/[A-Za-z0-9\u00C0-\u024F]/.test(ch)) {
+          hasFallbackBasicChar = true;
+        }
+      } else {
+        hasEmbeddedChar = true;
+      }
+      resolvedItems.push({ text: res.emittedText, key: res.key, style: res.style });
+      tIdx += res.consumedCount;
     }
-    idx += resolved.consumedCount;
-  }
 
-  if (curText && curStyle) {
-    runs.push({ text: curText, ...curStyle });
+    // Se un blocco modificato ha una parola spezzata tra subset incompleto e fallback su lettere/numeri base,
+    // rendi l'intera parola uniforme col fallback per evitare stacchi di stile dentro la parola stessa.
+    if (isEditedBlock && hasFallbackBasicChar && hasEmbeddedChar && !/^\s+$/.test(token)) {
+      return [{ text: token, ...fb, usesEmbeddedFont: false }];
+    }
+
+    const tokenRuns: FontTextRun[] = [];
+    let curKey: string | null = null;
+    let curStyle: Omit<FontTextRun, 'text'> | null = null;
+    let curText = '';
+    for (const item of resolvedItems) {
+      if (curKey === null) {
+        curKey = item.key;
+        curStyle = item.style;
+        curText = item.text;
+      } else if (item.key === curKey) {
+        curText += item.text;
+      } else {
+        tokenRuns.push({ text: curText, ...curStyle! });
+        curKey = item.key;
+        curStyle = item.style;
+        curText = item.text;
+      }
+    }
+    if (curText && curStyle) {
+      tokenRuns.push({ text: curText, ...curStyle });
+    }
+    return tokenRuns;
+  };
+
+  const runs: FontTextRun[] = [];
+  const rawTokens = normalizedLineText.match(/\s+|\S+/g) ?? [normalizedLineText];
+  for (const tok of rawTokens) {
+    for (const r of resolveTokenRuns(tok)) {
+      const prev = runs[runs.length - 1];
+      if (
+        prev &&
+        prev.fontFamily === r.fontFamily &&
+        prev.fontWeight === r.fontWeight &&
+        prev.fontStyle === r.fontStyle &&
+        Boolean(prev.usesEmbeddedFont) === Boolean(r.usesEmbeddedFont)
+      ) {
+        prev.text += r.text;
+      } else {
+        runs.push(r);
+      }
+    }
   }
 
   return runs;
@@ -1918,11 +1959,20 @@ export function computeBlockTypographyCalibration(
 
   const isOcr = block.source === 'ocr';
   const effectiveSize = block.exactFontSize ?? block.fontSize;
-  const spanPt = orientedSpanPt ?? block.width;
+  const origSize =
+    typeof block.originalFontSize === 'number' &&
+    Number.isFinite(block.originalFontSize) &&
+    block.originalFontSize > 0.5
+      ? block.originalFontSize
+      : effectiveSize;
+  const sizeRatio = origSize > 0.5 ? effectiveSize / origSize : 1;
+  const spanPt =
+    orientedSpanPt ??
+    (block.maskRect.width > 4 ? block.maskRect.width : block.width);
   if (
     spanPt <= 4 ||
-    effectiveSize <= 0.5 ||
-    (spanPt < effectiveSize * 1.1 && block.originalText.trim().length > 2)
+    origSize <= 0.5 ||
+    (spanPt < origSize * 1.1 && block.originalText.trim().length > 2)
   ) {
     return ZERO_TYPOGRAPHY_CALIBRATION;
   }
@@ -1932,6 +1982,8 @@ export function computeBlockTypographyCalibration(
 
   const origStyleBlock: TextBlock = {
     ...block,
+    fontSize: origSize,
+    exactFontSize: origSize,
     isBold: block.originalIsBold ?? block.isBold,
     isItalic: block.originalIsItalic ?? block.isItalic,
   };
@@ -1940,8 +1992,8 @@ export function computeBlockTypographyCalibration(
     (block.originalIsItalic !== undefined && block.isItalic !== block.originalIsItalic);
 
   const normalizedOrig = block.originalText.replace(/[\u00A0\u2007\u202F]/g, ' ');
-  const measurePx = Math.max(16, Math.min(100, effectiveSize));
-  const sizeScale = effectiveSize / measurePx;
+  const measurePx = Math.max(16, Math.min(100, origSize));
+  const sizeScale = origSize / measurePx;
   const baseScaleX = block.fontScaleX ?? 1;
 
   const runs = splitTextLineIntoFontRuns(origStyleBlock, normalizedOrig);
@@ -1965,14 +2017,14 @@ export function computeBlockTypographyCalibration(
   const origCharCount = chars.length;
 
   const maxSpaceDeltaRatio = isOcr ? 0.18 : 0.22;
-  const minSpaceClamp = (isOcr ? -0.18 : -0.24) * effectiveSize;
-  const maxSpaceClamp = (isOcr ? 0.3 : 0.45) * effectiveSize;
+  const minSpaceClamp = -0.14 * origSize;
+  const maxSpaceClamp = (isOcr ? 0.3 : 0.45) * origSize;
 
   let spaceAdjustPt = 0;
   if (origSpaceCount > 0 && Math.abs(deltaPt) / targetLocalPt <= maxSpaceDeltaRatio) {
     const rawSpace = deltaPt / origSpaceCount;
     const clamped = Math.max(minSpaceClamp, Math.min(maxSpaceClamp, rawSpace));
-    if (Math.abs(clamped) >= 0.012 * effectiveSize || Math.abs(deltaPt) >= 0.35) {
+    if (Math.abs(clamped) >= 0.012 * origSize || Math.abs(deltaPt) >= 0.35) {
       spaceAdjustPt = clamped;
     }
   }
@@ -1990,8 +2042,8 @@ export function computeBlockTypographyCalibration(
       Math.abs(residualPt) / targetLocalPt <= 0.38
     ) {
       const perGap = residualPt / (origCharCount - 1);
-      if (Math.abs(perGap) >= 0.012 * effectiveSize) {
-        letterSpacingPt = Math.max(-0.06 * effectiveSize, Math.min(0.35 * effectiveSize, perGap));
+      if (Math.abs(perGap) >= 0.012 * origSize) {
+        letterSpacingPt = Math.max(-0.06 * origSize, Math.min(0.35 * origSize, perGap));
       }
     } else if (
       origSpaceCount > 0 &&
@@ -2000,7 +2052,7 @@ export function computeBlockTypographyCalibration(
       Math.abs(residualPt) / targetLocalPt > 0.03
     ) {
       const perGap = residualPt / (origCharCount - 1);
-      if (Math.abs(perGap) >= 0.012 * effectiveSize && Math.abs(perGap) <= 0.25 * effectiveSize) {
+      if (Math.abs(perGap) >= 0.012 * origSize && Math.abs(perGap) <= 0.25 * origSize) {
         letterSpacingPt = perGap;
       }
     }
@@ -2013,8 +2065,8 @@ export function computeBlockTypographyCalibration(
       residualPt / targetLocalPt <= (isOcr ? 0.38 : 0.42)
     ) {
       const perGap = residualPt / (origCharCount - 1);
-      if (perGap >= 0.03 * effectiveSize) {
-        letterSpacingPt = Math.min(0.38 * effectiveSize, perGap);
+      if (perGap >= 0.03 * origSize) {
+        letterSpacingPt = Math.min(0.38 * origSize, perGap);
       }
     } else if (!styleDiffersFromOriginal && Math.abs(residualPt) > 0.35) {
       const adjustedLocalPt = Math.max(1, naturalPt + spaceAdjustPt * origSpaceCount);
@@ -2027,7 +2079,11 @@ export function computeBlockTypographyCalibration(
     }
   }
 
-  return { spaceAdjustPt, letterSpacingPt, metricScaleX };
+  return {
+    spaceAdjustPt: spaceAdjustPt * sizeRatio,
+    letterSpacingPt: letterSpacingPt * sizeRatio,
+    metricScaleX,
+  };
 }
 
 function measureCalibratedRunLinePt(
@@ -2062,38 +2118,92 @@ function measureCalibratedRunLinePt(
 
 /**
  * Calcola le dimensioni visive (in punti PDF) di un blocco modificato o aggiunto
- * in modo che il riquadro interattivo coincida con il testo disegnato sul canvas.
+ * in modo che il riquadro interattivo si adatti esattamente a testo, font e dimensione correnti.
  */
-export function measureBlockVisualBounds(block: TextBlock): { width: number; height: number } {
+export function measureBlockVisualBounds(
+  block: TextBlock,
+  orientation?: { ux: number; uy: number }
+): { width: number; height: number } {
   const effectiveSize = block.exactFontSize ?? block.fontSize;
   const scaleX = block.fontScaleX ?? 1;
   const lines = block.text.split('\n');
   const lineStep = effectiveSize * 1.18;
-  const baseOffset =
-    typeof block.baselineY === 'number' && Number.isFinite(block.baselineY)
-      ? Math.max(effectiveSize * 0.65, block.baselineY - block.y)
-      : effectiveSize * 0.82;
-  const minHeight = Math.max(
-    lines.length === 1 ? block.height : effectiveSize * 1.18,
-    baseOffset + Math.max(0, lines.length - 1) * lineStep + effectiveSize * 0.24
-  );
+  const isVerticalOriented = Boolean(orientation && Math.abs(orientation.uy) > 0.55);
 
-  // I blocchi a riga singola il cui testo corrisponde all'originale calibrano la larghezza su block.width
-  if (
-    lines.length === 1 &&
-    block.originalText !== '' &&
-    block.text === block.originalText &&
-    block.width > 4
-  ) {
-    return { width: block.width, height: minHeight };
+  const origSize =
+    typeof block.originalFontSize === 'number' && Number.isFinite(block.originalFontSize)
+      ? block.originalFontSize
+      : effectiveSize;
+  const sizeChanged =
+    block.originalFontSize !== undefined && Math.abs(effectiveSize - origSize) > 0.05;
+  const styleChanged =
+    (block.originalIsBold !== undefined && block.isBold !== block.originalIsBold) ||
+    (block.originalIsItalic !== undefined && block.isItalic !== block.originalIsItalic) ||
+    block.useOriginalFont === false;
+  const textChanged = block.text !== block.originalText || block.source === 'added';
+
+  const origWidth = block.maskRect.width > 4 ? block.maskRect.width : block.width;
+  const origHeight = block.maskRect.height > 4 ? block.maskRect.height : block.height;
+
+  if (!textChanged && !sizeChanged && !styleChanged && lines.length === 1 && block.originalText !== '' && origWidth > 4) {
+    return { width: origWidth, height: origHeight };
   }
 
   const ctx = getProbeContext();
-  if (!ctx) {
-    return { width: block.width, height: minHeight };
+  let ascPt = effectiveSize * 0.85;
+  let descPt = effectiveSize * 0.24;
+  if (ctx) {
+    const cssFont = resolveBlockCssFont(block);
+    const probePx = Math.max(16, Math.min(100, effectiveSize));
+    const probeScale = effectiveSize / probePx;
+    ctx.font = `${cssFont.fontStyle} ${cssFont.fontWeight} ${probePx}px ${cssFont.fontFamily}`;
+    const m = ctx.measureText('Hg');
+    if (typeof m.fontBoundingBoxAscent === 'number' && m.fontBoundingBoxAscent > 0) {
+      ascPt = Math.max(ascPt, m.fontBoundingBoxAscent * probeScale);
+    } else if (typeof m.actualBoundingBoxAscent === 'number' && m.actualBoundingBoxAscent > 0) {
+      ascPt = Math.max(ascPt, m.actualBoundingBoxAscent * probeScale);
+    }
+    if (typeof m.fontBoundingBoxDescent === 'number' && m.fontBoundingBoxDescent >= 0) {
+      descPt = Math.max(descPt, m.fontBoundingBoxDescent * probeScale);
+    } else if (typeof m.actualBoundingBoxDescent === 'number' && m.actualBoundingBoxDescent >= 0) {
+      descPt = Math.max(descPt, m.actualBoundingBoxDescent * probeScale);
+    }
   }
 
-  const cal = computeBlockTypographyCalibration(block);
+  const isUprightHorizontal =
+    !orientation || (orientation.ux > 0.55 && Math.abs(orientation.uy) <= 0.55);
+  const baseOffset =
+    isUprightHorizontal &&
+    typeof block.baselineY === 'number' &&
+    Number.isFinite(block.baselineY)
+      ? Math.max(effectiveSize * 0.65, block.baselineY - block.y)
+      : Math.max(ascPt, effectiveSize * 0.82);
+  const lineBlockHeight = Math.max(
+    effectiveSize * 1.18,
+    baseOffset + Math.max(0, lines.length - 1) * lineStep + descPt,
+    lines.length === 1 ? ascPt + descPt : 0
+  );
+
+  const orientedSpanPt = orientation
+    ? Math.hypot(
+        (block.maskRect.width > 4 ? block.maskRect.width : block.width) * orientation.ux,
+        (block.maskRect.height > 4 ? block.maskRect.height : block.height) * orientation.uy
+      )
+    : origWidth;
+
+  if (!ctx) {
+    const estRatio = origSize > 0.5 ? effectiveSize / origSize : 1;
+    const origSpan = isVerticalOriented ? origHeight : origWidth;
+    const maxLineChars = Math.max(1, ...lines.map((l) => l.length));
+    const estW = textChanged
+      ? Math.max(8, maxLineChars * effectiveSize * 0.54 * scaleX + 1.5)
+      : Math.max(8, origSpan * estRatio);
+    return isVerticalOriented
+      ? { width: Math.max(8, lineBlockHeight), height: estW }
+      : { width: estW, height: lineBlockHeight };
+  }
+
+  const cal = computeBlockTypographyCalibration(block, orientedSpanPt);
   let maxLineWidth = 0;
   for (const line of lines) {
     if (!line) continue;
@@ -2101,9 +2211,17 @@ export function measureBlockVisualBounds(block: TextBlock): { width: number; hei
     if (lineW > maxLineWidth) maxLineWidth = lineW;
   }
 
+  const measuredSpanW = Math.max(8, maxLineWidth + 1.5);
+  if (isVerticalOriented) {
+    return {
+      width: Math.max(8, lineBlockHeight),
+      height: measuredSpanW,
+    };
+  }
+
   return {
-    width: Math.max(block.width, maxLineWidth + 0.5),
-    height: minHeight,
+    width: measuredSpanW,
+    height: lineBlockHeight,
   };
 }
 
@@ -2113,12 +2231,13 @@ export function measureBlockVisualBounds(block: TextBlock): { width: number; hei
  */
 export function measurePreviewLineAdvancePt(
   block: TextBlock,
-  lineText: string
+  lineText: string,
+  orientedSpanPt?: number
 ): number | null {
   if (!lineText) return 0;
   const ctx = getProbeContext();
   if (!ctx) return null;
-  const cal = computeBlockTypographyCalibration(block);
+  const cal = computeBlockTypographyCalibration(block, orientedSpanPt);
   return measureCalibratedRunLinePt(ctx, block, lineText, cal);
 }
 

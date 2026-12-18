@@ -540,7 +540,7 @@ export const HeaderCompactOverflowMenu: React.FC<HeaderCompactOverflowMenuProps>
               <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                 {hasLoadedEditorPdf ? 'Passa documento a...' : 'Vai a servizio'}
               </div>
-              {(['edit', 'merge', 'compress', 'convert', 'security'] as SuiteServiceId[])
+              {(['edit', 'templates', 'merge', 'compress', 'convert', 'security'] as SuiteServiceId[])
                 .filter((svc) => svc !== activeService)
                 .map((svc: SuiteServiceId | ToolServiceId) => (
                   <button

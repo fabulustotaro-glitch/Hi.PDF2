@@ -1,6 +1,6 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PdfImageRegion, PdfPageModel, TextBlock } from '../types/pdf';
-import { renderDeferredVectorLineDataUrl } from './pdfLoader';
+import { getImageMaskFillColor, renderDeferredVectorLineDataUrl } from './pdfLoader';
 
 interface PdfJsImageLike {
   width?: number;
@@ -180,10 +180,28 @@ export async function ensureImageDataUrlsLoaded(
   return result;
 }
 
+function parseHexColorRgb(hex: string): [number, number, number] | null {
+  const clean = hex.trim().replace(/^#/, '');
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null;
+  }
+  if (clean.length >= 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) ? [r, g, b] : null;
+  }
+  return null;
+}
+
 /**
  * Converts a PDF.js image object (ImageBitmap or RGBA/RGB/1bpp pixel buffer) into an HTMLCanvasElement.
+ * When maskFillHex is provided for an ImageMask, foreground stencil bits become maskFillHex and background bits become transparent.
  */
-export function pdfJsImageDataToCanvas(raw: unknown): HTMLCanvasElement | null {
+export function pdfJsImageDataToCanvas(raw: unknown, maskFillHex?: string): HTMLCanvasElement | null {
   if (!raw || typeof raw !== 'object' || typeof document === 'undefined') return null;
   const imgData = raw as PdfJsImageLike;
   const width = Math.round(imgData.width ?? 0);
@@ -199,6 +217,13 @@ export function pdfJsImageDataToCanvas(raw: unknown): HTMLCanvasElement | null {
   if (imgData.bitmap) {
     try {
       ctx.drawImage(imgData.bitmap, 0, 0, width, height);
+      if (maskFillHex) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-in';
+        ctx.fillStyle = maskFillHex;
+        ctx.fillRect(0, 0, width, height);
+        ctx.restore();
+      }
       return canvas;
     } catch {
       canvas.width = 0;
@@ -217,10 +242,20 @@ export function pdfJsImageDataToCanvas(raw: unknown): HTMLCanvasElement | null {
   const out = ctx.createImageData(width, height);
   const dest = out.data;
   const kind = imgData.kind ?? pdfjsLib.ImageKind.RGBA_32BPP;
+  const maskRgb = maskFillHex ? parseHexColorRgb(maskFillHex) : null;
 
   if (kind === pdfjsLib.ImageKind.RGBA_32BPP) {
     const limit = Math.min(dest.length, src.length);
     dest.set(src.subarray(0, limit));
+    if (maskRgb) {
+      for (let i = 0; i < limit; i += 4) {
+        if (dest[i + 3] > 0) {
+          dest[i] = maskRgb[0];
+          dest[i + 1] = maskRgb[1];
+          dest[i + 2] = maskRgb[2];
+        }
+      }
+    }
     ctx.putImageData(out, 0, 0);
     return canvas;
   }
@@ -246,12 +281,27 @@ export function pdfJsImageDataToCanvas(raw: unknown): HTMLCanvasElement | null {
         const byteOffset = srcIdx + (x >> 3);
         if (byteOffset >= src.length) break;
         const bit = (src[byteOffset] >> (7 - (x & 7))) & 1;
-        const val = bit ? 255 : 0;
         const pIdx = rowOffset + x * 4;
-        dest[pIdx] = val;
-        dest[pIdx + 1] = val;
-        dest[pIdx + 2] = val;
-        dest[pIdx + 3] = 255;
+        if (maskRgb) {
+          // PDF.js putBinaryImageMask treats bit === 0 as foreground ink and bit === 1 as transparent
+          if (bit === 0) {
+            dest[pIdx] = maskRgb[0];
+            dest[pIdx + 1] = maskRgb[1];
+            dest[pIdx + 2] = maskRgb[2];
+            dest[pIdx + 3] = 255;
+          } else {
+            dest[pIdx] = 0;
+            dest[pIdx + 1] = 0;
+            dest[pIdx + 2] = 0;
+            dest[pIdx + 3] = 0;
+          }
+        } else {
+          const val = bit ? 255 : 0;
+          dest[pIdx] = val;
+          dest[pIdx + 1] = val;
+          dest[pIdx + 2] = val;
+          dest[pIdx + 3] = 255;
+        }
       }
       srcIdx += bytesPerRow;
     }
@@ -441,6 +491,232 @@ export function cropCanvasRegionToDataUrl(
   }
 }
 
+/**
+ * Crops a segmented illustration/logo from a raster page and removes only
+ * border-connected uniform/striped background pixels (with soft anti-halo alpha feathering)
+ * so moving the cutout over any band/color leaves zero rectangular box or JPEG halo.
+ * Real rectangular photographs (busy/varied borders) are preserved 100% opaque.
+ */
+export function buildCutoutImageDataUrlFromCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  rect: { x: number; y: number; width: number; height: number },
+  scale: number
+): string | undefined {
+  if (typeof document === 'undefined' || sourceCanvas.width === 0 || sourceCanvas.height === 0) {
+    return undefined;
+  }
+
+  const sx = Math.max(0, Math.floor(rect.x * scale));
+  const sy = Math.max(0, Math.floor(rect.y * scale));
+  const ex = Math.min(sourceCanvas.width, Math.ceil((rect.x + rect.width) * scale));
+  const ey = Math.min(sourceCanvas.height, Math.ceil((rect.y + rect.height) * scale));
+  const sw = ex - sx;
+  const sh = ey - sy;
+  if (sw <= 1 || sh <= 1) return undefined;
+
+  const outScale = Math.min(1, MAX_EXTRACTED_IMAGE_DIM / Math.max(sw, sh));
+  const outW = Math.max(2, Math.round(sw * outScale));
+  const outH = Math.max(2, Math.round(sh * outScale));
+
+  const out = document.createElement('canvas');
+  out.width = outW;
+  out.height = outH;
+  const ctx = out.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    out.width = 0;
+    out.height = 0;
+    return undefined;
+  }
+
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(sourceCanvas, sx, sy, sw, sh, 0, 0, outW, outH);
+
+  try {
+    const imgData = ctx.getImageData(0, 0, outW, outH);
+    const data = imgData.data;
+
+    // Sample perimeter pixels and keep up to 3 dominant light/neutral border color clusters
+    // (handles illustrations sitting across a white band + light-gray/blue horizontal stripe)
+    const bins = new Map<string, { rSum: number; gSum: number; bSum: number; count: number }>();
+    let borderTotal = 0;
+    const addBorderPx = (bx: number, by: number) => {
+      const idx = (by * outW + bx) * 4;
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      const key = `${r >> 3},${g >> 3},${b >> 3}`;
+      let entry = bins.get(key);
+      if (!entry) {
+        entry = { rSum: 0, gSum: 0, bSum: 0, count: 0 };
+        bins.set(key, entry);
+      }
+      entry.rSum += r;
+      entry.gSum += g;
+      entry.bSum += b;
+      entry.count++;
+      borderTotal++;
+    };
+
+    const stepX = Math.max(1, Math.floor(outW / 120));
+    const stepY = Math.max(1, Math.floor(outH / 120));
+    for (let x = 0; x < outW; x += stepX) {
+      addBorderPx(x, 0);
+      addBorderPx(x, outH - 1);
+    }
+    for (let y = 1; y < outH - 1; y += stepY) {
+      addBorderPx(0, y);
+      addBorderPx(outW - 1, y);
+    }
+
+    const sortedBins = Array.from(bins.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3);
+    const bgClusters: Array<{ r: number; g: number; b: number; count: number }> = [];
+    let matchedBorder = 0;
+    for (const bin of sortedBins) {
+      const r = Math.round(bin.rSum / bin.count);
+      const g = Math.round(bin.gSum / bin.count);
+      const b = Math.round(bin.bSum / bin.count);
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      const sat = Math.max(r, g, b) - Math.min(r, g, b);
+      // Only treat clean light/neutral paper or subtle tint bands as removable cutout backdrop
+      if (lum >= 200 && sat <= 38 && bin.count >= Math.max(3, borderTotal * 0.08)) {
+        bgClusters.push({ r, g, b, count: bin.count });
+        matchedBorder += bin.count;
+      }
+    }
+
+    // If border doesn't look like a clean cutout backdrop (e.g. a real rectangular photo), keep opaque
+    const minCoverage = Math.min(0.45, 0.28 + (bgClusters.length > 1 ? 0.08 : 0));
+    if (bgClusters.length > 0 && borderTotal > 0 && matchedBorder / borderTotal >= minCoverage) {
+      const total = outW * outH;
+      const bgMask = new Uint8Array(total);
+      const queue = new Int32Array(total);
+      let head = 0;
+      let tail = 0;
+
+      const distToNearestBg = (r: number, g: number, b: number): number => {
+        let best = 999;
+        for (const c of bgClusters) {
+          const d = Math.abs(r - c.r) + Math.abs(g - c.g) + Math.abs(b - c.b);
+          if (d < best) best = d;
+        }
+        return best;
+      };
+
+      const HARD_BG_DIST = 34;
+      const SOFT_BG_DIST = 66;
+
+      const trySeed = (px: number, py: number) => {
+        const p = py * outW + px;
+        if (bgMask[p]) return;
+        const idx = p * 4;
+        const r = data[idx];
+        const g = data[idx + 1];
+        const b = data[idx + 2];
+        if (distToNearestBg(r, g, b) <= HARD_BG_DIST) {
+          bgMask[p] = 1;
+          queue[tail++] = p;
+        }
+      };
+
+      for (let x = 0; x < outW; x++) {
+        trySeed(x, 0);
+        trySeed(x, outH - 1);
+      }
+      for (let y = 1; y < outH - 1; y++) {
+        trySeed(0, y);
+        trySeed(outW - 1, y);
+      }
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % outW;
+        const cy = (cur - cx) / outW;
+        if (cx > 0) {
+          const n = cur - 1;
+          if (!bgMask[n]) {
+            const ni = n * 4;
+            if (distToNearestBg(data[ni], data[ni + 1], data[ni + 2]) <= HARD_BG_DIST) {
+              bgMask[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+        }
+        if (cx + 1 < outW) {
+          const n = cur + 1;
+          if (!bgMask[n]) {
+            const ni = n * 4;
+            if (distToNearestBg(data[ni], data[ni + 1], data[ni + 2]) <= HARD_BG_DIST) {
+              bgMask[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+        }
+        if (cy > 0) {
+          const n = cur - outW;
+          if (!bgMask[n]) {
+            const ni = n * 4;
+            if (distToNearestBg(data[ni], data[ni + 1], data[ni + 2]) <= HARD_BG_DIST) {
+              bgMask[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+        }
+        if (cy + 1 < outH) {
+          const n = cur + outW;
+          if (!bgMask[n]) {
+            const ni = n * 4;
+            if (distToNearestBg(data[ni], data[ni + 1], data[ni + 2]) <= HARD_BG_DIST) {
+              bgMask[n] = 1;
+              queue[tail++] = n;
+            }
+          }
+        }
+      }
+
+      // Only apply transparency if we cleared a meaningful exterior region AND kept real foreground content
+      const removedRatio = tail / Math.max(1, total);
+      if (removedRatio >= 0.04 && removedRatio <= 0.94) {
+        // Apply transparent exterior + 1px anti-halo edge feathering
+        for (let y = 0; y < outH; y++) {
+          const rowOff = y * outW;
+          for (let x = 0; x < outW; x++) {
+            const p = rowOff + x;
+            const idx = p * 4;
+            if (bgMask[p]) {
+              data[idx + 3] = 0;
+              continue;
+            }
+            // Soft-feather immediate border pixels touching exterior background to erase JPEG ringing halos
+            const touchesBg =
+              (x > 0 && bgMask[p - 1]) ||
+              (x + 1 < outW && bgMask[p + 1]) ||
+              (y > 0 && bgMask[p - outW]) ||
+              (y + 1 < outH && bgMask[p + outW]);
+            if (touchesBg) {
+              const d = distToNearestBg(data[idx], data[idx + 1], data[idx + 2]);
+              if (d <= SOFT_BG_DIST) {
+                const t = Math.max(0, Math.min(1, (d - HARD_BG_DIST * 0.5) / (SOFT_BG_DIST - HARD_BG_DIST * 0.5)));
+                data[idx + 3] = Math.round(data[idx + 3] * t * t);
+              }
+            }
+          }
+        }
+        ctx.putImageData(imgData, 0, 0);
+      }
+    }
+
+    return out.toDataURL('image/png');
+  } catch {
+    return undefined;
+  } finally {
+    out.width = 0;
+    out.height = 0;
+  }
+}
+
 export function sampleMedianBorderBackground(
   canvas: HTMLCanvasElement,
   rect: { x: number; y: number; width: number; height: number },
@@ -594,7 +870,8 @@ export function extractMissingPageImages(
             : pdfPage.commonObjs?.has(img.pdfObjId)
               ? pdfPage.commonObjs.get(img.pdfObjId)
               : null;
-          const rawCanvas = objData ? pdfJsImageDataToCanvas(objData) : null;
+          const maskColor = img.kind === 'mask' ? getImageMaskFillColor(img.id) : undefined;
+          const rawCanvas = objData ? pdfJsImageDataToCanvas(objData, maskColor) : null;
           if (rawCanvas) {
             try {
               const pageExtraRot = (((pageModel.extraRotation ?? 0) % 360) + 360) % 360;
@@ -626,7 +903,59 @@ export function extractMissingPageImages(
 
       if (!extractedUrl) {
         const cropSrc = hasValidTextless && textlessCanvas ? textlessCanvas : sourceCanvas;
-        extractedUrl = cropCanvasRegionToDataUrl(cropSrc, origRect, scale);
+        const overlappingTexts =
+          !hasValidTextless && !img.id.startsWith('line_') && !img.id.startsWith('seg_line_')
+            ? activeTextRects.filter((tr) => {
+                const ix0 = Math.max(origRect.x, tr.x);
+                const iy0 = Math.max(origRect.y, tr.y);
+                const ix1 = Math.min(origRect.x + origRect.width, tr.x + tr.width);
+                const iy1 = Math.min(origRect.y + origRect.height, tr.y + tr.height);
+                return ix1 > ix0 + 0.5 && iy1 > iy0 + 0.5;
+              })
+            : [];
+
+        const shouldCutout = Boolean(img.isSegmentedSubImage || img.kind === 'mask');
+
+        if (overlappingTexts.length > 0 && typeof document !== 'undefined') {
+          const tmpCanvas = document.createElement('canvas');
+          tmpCanvas.width = cropSrc.width;
+          tmpCanvas.height = cropSrc.height;
+          const tCtx = tmpCanvas.getContext('2d');
+          if (tCtx) {
+            tCtx.drawImage(cropSrc, 0, 0);
+            for (const tr of overlappingTexts) {
+              const patchErase = createImageRegionErasePatchCanvas(
+                cropSrc,
+                tr,
+                scale,
+                overlappingTexts.filter((other) => other !== tr)
+              );
+              if (patchErase) {
+                tCtx.drawImage(
+                  patchErase.canvas,
+                  patchErase.editorRect.x * scale,
+                  patchErase.editorRect.y * scale,
+                  patchErase.editorRect.width * scale,
+                  patchErase.editorRect.height * scale
+                );
+                patchErase.canvas.width = 0;
+                patchErase.canvas.height = 0;
+              }
+            }
+            extractedUrl = shouldCutout
+              ? buildCutoutImageDataUrlFromCanvas(tmpCanvas, origRect, scale)
+              : cropCanvasRegionToDataUrl(tmpCanvas, origRect, scale);
+          }
+          tmpCanvas.width = 0;
+          tmpCanvas.height = 0;
+        }
+
+        if (!extractedUrl) {
+          extractedUrl = shouldCutout
+            ? buildCutoutImageDataUrlFromCanvas(cropSrc, origRect, scale)
+            : cropCanvasRegionToDataUrl(cropSrc, origRect, scale);
+        }
+
         if (extractedUrl) {
           resetExtraRotation = true;
           if (hasValidTextless || !pageModel.hasNativeText) {
@@ -923,6 +1252,303 @@ export function createThinRuleErasePatchCanvas(
 }
 
 /**
+ * Generates a seamless background-reconstructing patch canvas erasing a rectangular
+ * image region (e.g. segmented illustration on a striped/wavy/JPEG page) by interpolating
+ * clean outer border pixels (preferring horizontal row bands on striped flyers, vertical
+ * columns on vertical bands, or smooth bilinear fill on 2D gradients) while ignoring
+ * nearby text blocks so text ink never bleeds into the erased patch.
+ */
+export function createImageRegionErasePatchCanvas(
+  sourceCanvas: HTMLCanvasElement,
+  rect: { x: number; y: number; width: number; height: number },
+  scale: number,
+  excludeTextRects?: Array<{ x: number; y: number; width: number; height: number }>
+): {
+  canvas: HTMLCanvasElement;
+  editorRect: { x: number; y: number; width: number; height: number };
+} | null {
+  if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0 || scale <= 0) {
+    return null;
+  }
+  const sCtx = sourceCanvas.getContext('2d', { willReadFrequently: true });
+  if (!sCtx) return null;
+
+  // Slightly expand outward to wipe JPEG ringing halos around illustration silhouettes,
+  // while clamping away from non-overlapping active text blocks.
+  const basePad = Math.max(1, Math.min(6, Math.ceil(1.6 * scale)));
+  let px0 = Math.max(0, Math.floor(rect.x * scale) - basePad);
+  let py0 = Math.max(0, Math.floor(rect.y * scale) - basePad);
+  let px1 = Math.min(sourceCanvas.width, Math.ceil((rect.x + rect.width) * scale) + basePad);
+  let py1 = Math.min(sourceCanvas.height, Math.ceil((rect.y + rect.height) * scale) + basePad);
+
+  const origL = Math.floor(rect.x * scale);
+  const origT = Math.floor(rect.y * scale);
+  const origR = Math.ceil((rect.x + rect.width) * scale);
+  const origB = Math.ceil((rect.y + rect.height) * scale);
+
+  if (excludeTextRects && excludeTextRects.length > 0) {
+    const gap = Math.max(1, Math.round(0.8 * scale));
+    for (const tr of excludeTextRects) {
+      const tl = Math.floor(tr.x * scale);
+      const tt = Math.floor(tr.y * scale);
+      const trR = Math.ceil((tr.x + tr.width) * scale);
+      const tb = Math.ceil((tr.y + tr.height) * scale);
+      if (tb > origT && tt < origB) {
+        if (trR <= origL + 2 && trR + gap > px0) px0 = Math.min(origL, trR + gap);
+        if (tl >= origR - 2 && tl - gap < px1) px1 = Math.max(origR, tl - gap);
+      }
+      if (trR > origL && tl < origR) {
+        if (tb <= origT + 2 && tb + gap > py0) py0 = Math.min(origT, tb + gap);
+        if (tt >= origB - 2 && tt - gap < py1) py1 = Math.max(origB, tt - gap);
+      }
+    }
+  }
+
+  const pw = px1 - px0;
+  const ph = py1 - py0;
+  if (pw <= 1 || ph <= 1) return null;
+
+  const borderDepth = Math.max(4, Math.min(12, Math.round(6 * scale)));
+  const rx0 = Math.max(0, px0 - borderDepth);
+  const ry0 = Math.max(0, py0 - borderDepth);
+  const rx1 = Math.min(sourceCanvas.width, px1 + borderDepth);
+  const ry1 = Math.min(sourceCanvas.height, py1 + borderDepth);
+  const rw = rx1 - rx0;
+  const rh = ry1 - ry0;
+  if (rw <= 2 || rh <= 2) return null;
+
+  let srcData: Uint8ClampedArray;
+  try {
+    srcData = sCtx.getImageData(rx0, ry0, rw, rh).data;
+  } catch {
+    return null;
+  }
+
+  const scaledExclude =
+    excludeTextRects && excludeTextRects.length > 0
+      ? excludeTextRects
+          .map((er) => ({
+            l: Math.floor(er.x * scale) - 1,
+            t: Math.floor(er.y * scale) - 1,
+            r: Math.ceil((er.x + er.width) * scale) + 1,
+            b: Math.ceil((er.y + er.height) * scale) + 1,
+          }))
+          .filter((er) => er.r > rx0 && er.l < rx1 && er.b > ry0 && er.t < ry1)
+      : null;
+
+  const isExcluded = (gx: number, gy: number): boolean => {
+    if (!scaledExclude) return false;
+    for (let i = 0; i < scaledExclude.length; i++) {
+      const er = scaledExclude[i];
+      if (gx >= er.l && gx < er.r && gy >= er.t && gy < er.b) return true;
+    }
+    return false;
+  };
+
+  const getRgb = (gx: number, gy: number): [number, number, number] => {
+    const cx = Math.max(rx0, Math.min(rx1 - 1, gx)) - rx0;
+    const cy = Math.max(ry0, Math.min(ry1 - 1, gy)) - ry0;
+    const idx = (cy * rw + cx) * 4;
+    return [srcData[idx], srcData[idx + 1], srcData[idx + 2]];
+  };
+
+  const dominantClusterMedian = (
+    samples: Array<[number, number, number]>,
+    fallback: [number, number, number]
+  ): [number, number, number] => {
+    if (samples.length === 0) return fallback;
+    const bins = new Map<string, Array<[number, number, number]>>();
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const key = `${s[0] >> 3},${s[1] >> 3},${s[2] >> 3}`;
+      let list = bins.get(key);
+      if (!list) {
+        list = [];
+        bins.set(key, list);
+      }
+      list.push(s);
+    }
+    let best: Array<[number, number, number]> = [];
+    for (const list of bins.values()) {
+      if (list.length > best.length) best = list;
+    }
+    if (best.length === 0) return fallback;
+    const rs = best.map((p) => p[0]).sort((a, b) => a - b);
+    const gs = best.map((p) => p[1]).sort((a, b) => a - b);
+    const bs = best.map((p) => p[2]).sort((a, b) => a - b);
+    const mid = Math.floor(best.length / 2);
+    return [rs[mid], gs[mid], bs[mid]];
+  };
+
+  // Global fallback from all border pixels
+  const globalSamples: Array<[number, number, number]> = [];
+  const sampleStep = Math.max(1, Math.floor(Math.max(pw, ph) / 64));
+  for (let gx = px0; gx < px1; gx += sampleStep) {
+    if (py0 > 0 && !isExcluded(gx, py0 - 2)) globalSamples.push(getRgb(gx, py0 - 2));
+    if (py1 < sourceCanvas.height && !isExcluded(gx, py1 + 1)) globalSamples.push(getRgb(gx, py1 + 1));
+  }
+  for (let gy = py0; gy < py1; gy += sampleStep) {
+    if (px0 > 0 && !isExcluded(px0 - 2, gy)) globalSamples.push(getRgb(px0 - 2, gy));
+    if (px1 < sourceCanvas.width && !isExcluded(px1 + 1, gy)) globalSamples.push(getRgb(px1 + 1, gy));
+  }
+  const globalBg = dominantClusterMedian(globalSamples, [255, 255, 255]);
+
+  const hasLeft = px0 > 0;
+  const hasRight = px1 < sourceCanvas.width;
+  const hasTop = py0 > 0;
+  const hasBot = py1 < sourceCanvas.height;
+
+  // Sample per-row left/right borders and measure horizontal band coherence
+  const rowLeft: Array<[number, number, number] | null> = new Array(ph).fill(null);
+  const rowRight: Array<[number, number, number] | null> = new Array(ph).fill(null);
+  let horizDiffSum = 0;
+  let horizPairs = 0;
+  for (let y = 0; y < ph; y++) {
+    const gy = py0 + y;
+    const lS: Array<[number, number, number]> = [];
+    const rS: Array<[number, number, number]> = [];
+    if (hasLeft) {
+      for (let gx = Math.max(rx0, px0 - borderDepth); gx < px0; gx++) {
+        if (!isExcluded(gx, gy)) lS.push(getRgb(gx, gy));
+      }
+      if (lS.length > 0) rowLeft[y] = dominantClusterMedian(lS, globalBg);
+    }
+    if (hasRight) {
+      for (let gx = px1; gx < Math.min(rx1, px1 + borderDepth); gx++) {
+        if (!isExcluded(gx, gy)) rS.push(getRgb(gx, gy));
+      }
+      if (rS.length > 0) rowRight[y] = dominantClusterMedian(rS, globalBg);
+    }
+    if (rowLeft[y] && rowRight[y]) {
+      const a = rowLeft[y]!;
+      const b = rowRight[y]!;
+      horizDiffSum += Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+      horizPairs++;
+    }
+  }
+
+  // Sample per-column top/bottom borders and measure vertical band coherence
+  const colTop: Array<[number, number, number] | null> = new Array(pw).fill(null);
+  const colBot: Array<[number, number, number] | null> = new Array(pw).fill(null);
+  let vertDiffSum = 0;
+  let vertPairs = 0;
+  for (let x = 0; x < pw; x++) {
+    const gx = px0 + x;
+    const tS: Array<[number, number, number]> = [];
+    const bS: Array<[number, number, number]> = [];
+    if (hasTop) {
+      for (let gy = Math.max(ry0, py0 - borderDepth); gy < py0; gy++) {
+        if (!isExcluded(gx, gy)) tS.push(getRgb(gx, gy));
+      }
+      if (tS.length > 0) colTop[x] = dominantClusterMedian(tS, globalBg);
+    }
+    if (hasBot) {
+      for (let gy = py1; gy < Math.min(ry1, py1 + borderDepth); gy++) {
+        if (!isExcluded(gx, gy)) bS.push(getRgb(gx, gy));
+      }
+      if (bS.length > 0) colBot[x] = dominantClusterMedian(bS, globalBg);
+    }
+    if (colTop[x] && colBot[x]) {
+      const a = colTop[x]!;
+      const b = colBot[x]!;
+      vertDiffSum += Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
+      vertPairs++;
+    }
+  }
+
+  const avgHorizDiff = horizPairs > 0 ? horizDiffSum / horizPairs : 999;
+  const avgVertDiff = vertPairs > 0 ? vertDiffSum / vertPairs : 999;
+  const useHorizBands = horizPairs > 0 && (avgHorizDiff <= 24 || avgHorizDiff <= avgVertDiff * 0.85);
+  const useVertBands = !useHorizBands && vertPairs > 0 && avgVertDiff <= 24;
+
+  // Fill any missing row/col entries from nearest valid neighbor
+  const fillMissing = (arr: Array<[number, number, number] | null>) => {
+    let last: [number, number, number] | null = null;
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i]) last = arr[i];
+      else if (last) arr[i] = last;
+    }
+    last = null;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      if (arr[i]) last = arr[i];
+      else if (last) arr[i] = last;
+    }
+  };
+  fillMissing(rowLeft);
+  fillMissing(rowRight);
+  fillMissing(colTop);
+  fillMissing(colBot);
+
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = pw;
+  outCanvas.height = ph;
+  const oCtx = outCanvas.getContext('2d');
+  if (!oCtx) {
+    outCanvas.width = 0;
+    outCanvas.height = 0;
+    return null;
+  }
+
+  const outImg = oCtx.createImageData(pw, ph);
+  const out = outImg.data;
+
+  for (let y = 0; y < ph; y++) {
+    const ty = ph > 1 ? (y + 0.5) / ph : 0.5;
+    const rl = rowLeft[y] ?? rowRight[y] ?? globalBg;
+    const rr = rowRight[y] ?? rowLeft[y] ?? globalBg;
+
+    for (let x = 0; x < pw; x++) {
+      const tx = pw > 1 ? (x + 0.5) / pw : 0.5;
+      const oIdx = (y * pw + x) * 4;
+
+      let r: number;
+      let g: number;
+      let b: number;
+
+      if (useHorizBands) {
+        r = rl[0] * (1 - tx) + rr[0] * tx;
+        g = rl[1] * (1 - tx) + rr[1] * tx;
+        b = rl[2] * (1 - tx) + rr[2] * tx;
+      } else if (useVertBands) {
+        const ct = colTop[x] ?? colBot[x] ?? globalBg;
+        const cb = colBot[x] ?? colTop[x] ?? globalBg;
+        r = ct[0] * (1 - ty) + cb[0] * ty;
+        g = ct[1] * (1 - ty) + cb[1] * ty;
+        b = ct[2] * (1 - ty) + cb[2] * ty;
+      } else {
+        // Inverse-distance blend of all 4 border anchors (smooth on 2D waves/gradients)
+        const ct = colTop[x] ?? globalBg;
+        const cb = colBot[x] ?? globalBg;
+        const wl = 1 / Math.max(0.05, tx);
+        const wr = 1 / Math.max(0.05, 1 - tx);
+        const wt = 1 / Math.max(0.05, ty);
+        const wb = 1 / Math.max(0.05, 1 - ty);
+        const wSum = wl + wr + wt + wb;
+        r = (rl[0] * wl + rr[0] * wr + ct[0] * wt + cb[0] * wb) / wSum;
+        g = (rl[1] * wl + rr[1] * wr + ct[1] * wt + cb[1] * wb) / wSum;
+        b = (rl[2] * wl + rr[2] * wr + ct[2] * wt + cb[2] * wb) / wSum;
+      }
+
+      out[oIdx] = Math.max(0, Math.min(255, Math.round(r)));
+      out[oIdx + 1] = Math.max(0, Math.min(255, Math.round(g)));
+      out[oIdx + 2] = Math.max(0, Math.min(255, Math.round(b)));
+      out[oIdx + 3] = 255;
+    }
+  }
+
+  oCtx.putImageData(outImg, 0, 0);
+  return {
+    canvas: outCanvas,
+    editorRect: {
+      x: px0 / scale,
+      y: py0 / scale,
+      width: pw / scale,
+      height: ph / scale,
+    },
+  };
+}
+
+/**
  * Draws a single image element inside rect respecting extra 90deg CW rotation steps.
  */
 function drawRotatedImage(
@@ -972,6 +1598,7 @@ export function paintImageEditsOnCanvas(
     skipEraseOriginalMasks?: boolean;
     sourceCanvas?: HTMLCanvasElement | null;
     textlessCanvas?: HTMLCanvasElement | null;
+    excludeTextRects?: Array<{ x: number; y: number; width: number; height: number }>;
   }
 ) {
   if (!images || images.length === 0) return;
@@ -1024,7 +1651,28 @@ export function paintImageEditsOnCanvas(
         continue;
       }
 
-      const pad = (minDim <= 8 ? 0.35 : 0.6) * scale;
+      if (srcForErase) {
+        const patch = createImageRegionErasePatchCanvas(
+          srcForErase,
+          orig,
+          scale,
+          options?.excludeTextRects
+        );
+        if (patch) {
+          ctx.drawImage(
+            patch.canvas,
+            patch.editorRect.x * scale,
+            patch.editorRect.y * scale,
+            patch.editorRect.width * scale,
+            patch.editorRect.height * scale
+          );
+          patch.canvas.width = 0;
+          patch.canvas.height = 0;
+          continue;
+        }
+      }
+
+      const pad = (minDim <= 8 ? 0.35 : 0.8) * scale;
       ctx.fillStyle = img.backgroundColor || '#ffffff';
       ctx.fillRect(
         orig.x * scale - pad,

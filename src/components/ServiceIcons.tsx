@@ -232,6 +232,43 @@ export const SicurezzaPdfIcon: React.FC<IconProps> = ({ className = 'h-14 w-14' 
 );
 
 /**
+ * Icona vettoriale personalizzata per Modelli.PDF:
+ * squircle viola con foglio master preimpostato, intestazione e griglia modulare.
+ */
+export const ModelliPdfIcon: React.FC<IconProps> = ({ className = 'h-14 w-14' }) => (
+  <svg viewBox="0 0 64 64" fill="none" className={className} aria-hidden="true">
+    <defs>
+      <linearGradient id="modelliGrad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stopColor="#8B5CF6" />
+        <stop offset="100%" stopColor="#6D28D9" />
+      </linearGradient>
+    </defs>
+    <rect x="6" y="6" width="52" height="52" rx="14" fill="url(#modelliGrad)" />
+    {/* Back subtle layered master sheet */}
+    <rect
+      x="22"
+      y="14"
+      width="25"
+      height="32"
+      rx="4"
+      fill="white"
+      fillOpacity="0.22"
+    />
+    {/* Front Master sheet */}
+    <rect x="17" y="18" width="26" height="32" rx="4.5" fill="white" />
+    {/* Header band inside template */}
+    <rect x="20.5" y="21.5" width="19" height="5.5" rx="1.5" fill="#7C3AED" />
+    {/* Grid content blocks */}
+    <rect x="20.5" y="29.5" width="9" height="7" rx="1.2" fill="#EDE9FE" stroke="#8B5CF6" strokeWidth="1.2" />
+    <rect x="31.5" y="29.5" width="8" height="2.4" rx="1" fill="#C4B5FD" />
+    <rect x="31.5" y="34" width="8" height="2.4" rx="1" fill="#DDD6FE" />
+    {/* Bottom structured rows */}
+    <rect x="20.5" y="39.5" width="19" height="2.4" rx="1" fill="#A78BFA" />
+    <rect x="20.5" y="44" width="13" height="2.4" rx="1" fill="#DDD6FE" />
+  </svg>
+);
+
+/**
  * Mini icona 2x2 con i colori dei servizi Hi.PDF.
  */
 export const AllServicesGridIcon: React.FC<IconProps> = ({ className = 'h-4 w-4' }) => (

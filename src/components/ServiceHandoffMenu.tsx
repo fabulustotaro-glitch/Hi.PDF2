@@ -7,12 +7,14 @@ import {
   ComprimiPdfIcon,
   ConvertiPdfIcon,
   EditaPdfIcon,
+  ModelliPdfIcon,
   SicurezzaPdfIcon,
   UnisciPdfIcon,
 } from './ServiceIcons';
 
 const SERVICE_ICONS: Record<SuiteServiceId, React.FC<{ className?: string }>> = {
   edit: EditaPdfIcon,
+  templates: ModelliPdfIcon,
   merge: UnisciPdfIcon,
   compress: ComprimiPdfIcon,
   convert: ConvertiPdfIcon,
@@ -21,6 +23,7 @@ const SERVICE_ICONS: Record<SuiteServiceId, React.FC<{ className?: string }>> = 
 
 const SERVICE_DESCRIPTIONS: Record<SuiteServiceId, string> = {
   edit: 'Modifica testo, immagini o OCR',
+  templates: 'Scegli un PDF Master modificabile',
   merge: 'Aggiungi alla coda Unisci PDF',
   compress: 'Riduci il peso del documento',
   convert: 'Esporta in immagini, Word, TXT',
@@ -41,6 +44,7 @@ interface ServiceHandoffMenuProps {
   variant?: 'default' | 'toolbar' | 'header';
   fullWidthInGrid?: boolean;
   matchPrimarySize?: boolean;
+  includeTemplates?: boolean;
 }
 
 export const ServiceHandoffMenu: React.FC<ServiceHandoffMenuProps> = ({
@@ -57,6 +61,7 @@ export const ServiceHandoffMenu: React.FC<ServiceHandoffMenuProps> = ({
   variant = 'default',
   fullWidthInGrid = false,
   matchPrimarySize = false,
+  includeTemplates = false,
 }) => {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -164,7 +169,10 @@ export const ServiceHandoffMenu: React.FC<ServiceHandoffMenuProps> = ({
     };
   }, [open]);
 
-  const otherTargets = (['edit', 'merge', 'compress', 'convert', 'security'] as SuiteServiceId[]).filter(
+  const candidateTargets: SuiteServiceId[] = includeTemplates
+    ? ['edit', 'templates', 'merge', 'compress', 'convert', 'security']
+    : ['edit', 'merge', 'compress', 'convert', 'security'];
+  const otherTargets = candidateTargets.filter(
     (id) => id !== currentService && (!showDirectEditButton || id !== 'edit')
   );
 

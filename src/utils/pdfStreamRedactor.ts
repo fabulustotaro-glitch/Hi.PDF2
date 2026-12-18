@@ -572,7 +572,6 @@ function findMatchingRedactionZone(
   const [x10, y10] = applyMatrix(trm, advanceTextSpace, -absSize * 0.18);
   const [x11, y11] = applyMatrix(trm, advanceTextSpace, absSize * 0.78);
   const [x01, y01] = applyMatrix(trm, 0, absSize * 0.78);
-  const [sx, sy] = applyMatrix(trm, 0, absSize * 0.25);
 
   const tMinX = Math.min(x00, x10, x11, x01);
   const tMaxX = Math.max(x00, x10, x11, x01);
@@ -591,12 +590,14 @@ function findMatchingRedactionZone(
     const zW = Math.max(1, z.maxX - z.minX);
     const zH = Math.max(1, z.maxY - z.minY);
     const strongOverlapY =
-      overlapY >= Math.min(boxH, zH) * 0.35 || (centerY >= z.minY - 0.8 && centerY <= z.maxY + 0.8);
-    const strongOverlapX =
-      overlapX > Math.min(2.5, boxW * 0.35) ||
-      overlapX >= Math.min(boxW, zW) * 0.35 ||
-      (sx >= z.minX - 0.6 && sx <= z.maxX - 0.4 && sy >= z.minY - 0.6 && sy <= z.maxY + 0.6) ||
-      (centerX >= z.minX - 0.6 && centerX <= z.maxX + 0.6);
+      overlapY >= Math.min(boxH, zH) * 0.4 || (centerY >= z.minY - 0.8 && centerY <= z.maxY + 0.8);
+    // Avoid wiping an entire multi-word line/run or neighboring word when the redaction zone only grazes it
+    const isMuchWiderRun = boxW > zW * 1.45 && boxW > 18;
+    const strongOverlapX = isMuchWiderRun
+      ? overlapX >= boxW * 0.62
+      : overlapX >= boxW * 0.52 ||
+        (overlapX >= zW * 0.68 && boxW <= zW * 1.35) ||
+        (centerX >= z.minX - 0.6 && centerX <= z.maxX + 0.6 && boxW <= zW * 1.35);
 
     if (strongOverlapX && strongOverlapY) {
       return z;
@@ -821,8 +822,19 @@ function redactDecodedStream(
         redactedBlockIds.add(hit.blockId);
         if (trMode === 3) invisibleRedactedBlockIds.add(hit.blockId);
         markRedactionInsideMc();
-        // Preserva avanzamento cursore orizzontale senza mantenere alcun testo nello stream
-        replaceSpanWith(stmtStart, stmtEnd, ` ${adv.toFixed(2)} 0 Td `);
+        // Advance Tm WITHOUT mutating Tlm (using TJ numeric shift instead of Td)
+        const denom = Math.abs(tfs) * th;
+        if (Math.abs(denom) >= 0.05) {
+          const tjShift = -Math.round((adv / denom) * 1000);
+          replaceSpanWith(stmtStart, stmtEnd, tjShift !== 0 ? ` [${tjShift}] TJ ` : ' ');
+        } else {
+          const nextTm = multiplyMatrix([1, 0, 0, 1, adv, 0], tm);
+          replaceSpanWith(
+            stmtStart,
+            stmtEnd,
+            ` ${nextTm[0].toFixed(4)} ${nextTm[1].toFixed(4)} ${nextTm[2].toFixed(4)} ${nextTm[3].toFixed(4)} ${nextTm[4].toFixed(2)} ${nextTm[5].toFixed(2)} Tm `
+          );
+        }
       }
       tm = multiplyMatrix([1, 0, 0, 1, adv, 0], tm);
     } else if (op === "'" && operands.length >= 1) {
@@ -847,7 +859,13 @@ function redactDecodedStream(
         redactedBlockIds.add(hit.blockId);
         if (trMode === 3) invisibleRedactedBlockIds.add(hit.blockId);
         markRedactionInsideMc();
-        replaceSpanWith(stmtStart, stmtEnd, ` T* ${adv.toFixed(2)} 0 Td `);
+        const denom = Math.abs(tfs) * th;
+        if (Math.abs(denom) >= 0.05) {
+          const tjShift = -Math.round((adv / denom) * 1000);
+          replaceSpanWith(stmtStart, stmtEnd, tjShift !== 0 ? ` T* [${tjShift}] TJ ` : ' T* ');
+        } else {
+          replaceSpanWith(stmtStart, stmtEnd, ' T* ');
+        }
       }
       tm = multiplyMatrix([1, 0, 0, 1, adv, 0], tm);
     } else if (op === '"' && operands.length >= 3) {
@@ -874,7 +892,17 @@ function redactDecodedStream(
         redactedBlockIds.add(hit.blockId);
         if (trMode === 3) invisibleRedactedBlockIds.add(hit.blockId);
         markRedactionInsideMc();
-        replaceSpanWith(stmtStart, stmtEnd, ` ${tw} Tw ${tc} Tc T* ${adv.toFixed(2)} 0 Td `);
+        const denom = Math.abs(tfs) * th;
+        if (Math.abs(denom) >= 0.05) {
+          const tjShift = -Math.round((adv / denom) * 1000);
+          replaceSpanWith(
+            stmtStart,
+            stmtEnd,
+            tjShift !== 0 ? ` ${tw} Tw ${tc} Tc T* [${tjShift}] TJ ` : ` ${tw} Tw ${tc} Tc T* `
+          );
+        } else {
+          replaceSpanWith(stmtStart, stmtEnd, ` ${tw} Tw ${tc} Tc T* `);
+        }
       }
       tm = multiplyMatrix([1, 0, 0, 1, adv, 0], tm);
     } else if (op === 'TJ' && operands.length >= 1) {
@@ -921,7 +949,18 @@ function redactDecodedStream(
 
         if (anyRemovedInArray) {
           if (keptStringsCount === 0) {
-            replaceSpanWith(stmtStart, stmtEnd, ` ${totalAdv.toFixed(2)} 0 Td `);
+            const denom = Math.abs(tfs) * th;
+            if (Math.abs(denom) >= 0.05) {
+              const tjShift = -Math.round((totalAdv / denom) * 1000);
+              replaceSpanWith(stmtStart, stmtEnd, tjShift !== 0 ? ` [${tjShift}] TJ ` : ' ');
+            } else {
+              const nextTm = multiplyMatrix([1, 0, 0, 1, totalAdv, 0], tm);
+              replaceSpanWith(
+                stmtStart,
+                stmtEnd,
+                ` ${nextTm[0].toFixed(4)} ${nextTm[1].toFixed(4)} ${nextTm[2].toFixed(4)} ${nextTm[3].toFixed(4)} ${nextTm[4].toFixed(2)} ${nextTm[5].toFixed(2)} Tm `
+              );
+            }
           } else {
             // Ricostruisci l'array TJ mantenendo intatti esclusivamente i byte binari degli item non rimossi
             emitOriginalUpTo(arrTok.start);
@@ -948,10 +987,12 @@ function redactDecodedStream(
                 );
                 const hit = findMatchingRedactionZone(zones, subTm, ctm, adv, tfs);
                 if (hit) {
-                  const denom = Math.max(0.01, Math.abs(tfs) * th);
-                  const tjAdvanceNum = -Math.round((adv / denom) * 1000);
-                  if (tjAdvanceNum !== 0) {
-                    chunks.push(ASCII_ENCODER.encode(`${tjAdvanceNum} `));
+                  const denom = Math.abs(tfs) * th;
+                  if (Math.abs(denom) >= 0.05) {
+                    const tjAdvanceNum = -Math.round((adv / denom) * 1000);
+                    if (tjAdvanceNum !== 0) {
+                      chunks.push(ASCII_ENCODER.encode(`${tjAdvanceNum} `));
+                    }
                   }
                 } else {
                   chunks.push(bytes.subarray(item.start, item.end));
@@ -1913,8 +1954,13 @@ function matchSubpathToLineZone(
     !sub.isRect &&
     (uPts.length === 2 ||
       (uPts.length === 3 && Math.hypot(uPts[0][0] - uPts[2][0], uPts[0][1] - uPts[2][1]) < 0.6));
+  const isCompactMultiCurve =
+    !isSingleSegment &&
+    !sub.isRect &&
+    (sub.hasCurve || sub.pts.length >= 3) &&
+    Math.max(uW, uH) < 320;
 
-  if (!isSingleSegment && Math.min(uW, uH) > 10) return null;
+  if (!isSingleSegment && !isCompactMultiCurve && Math.min(uW, uH) > 10) return null;
   if (sub.isRect && uW > 12 && uH > 12) return null;
 
   const sMinX = uMinX - effHalfStroke;
@@ -1961,6 +2007,18 @@ function matchSubpathToLineZone(
       const ox = Math.min(sMaxX, z.maxX + tol) - Math.max(sMinX, z.minX - tol);
       const oy = Math.min(sMaxY, z.maxY + tol) - Math.max(sMinY, z.minY - tol);
       if (ox >= Math.max(sW, zW) * 0.65 && oy >= Math.max(sH, zH) * 0.65) {
+        return z;
+      }
+    } else if (isCompactMultiCurve && zW < 340 && zH < 340 && Math.min(zW, zH) >= 12) {
+      const curveTol = Math.max(tol, 3.5);
+      if (
+        sMinX >= z.minX - curveTol &&
+        sMaxX <= z.maxX + curveTol &&
+        sMinY >= z.minY - curveTol &&
+        sMaxY <= z.maxY + curveTol &&
+        sW <= zW + curveTol * 2 &&
+        sH <= zH + curveTol * 2
+      ) {
         return z;
       }
     }
@@ -2109,12 +2167,15 @@ function redactImagesInDecodedStream(
       ((op === 'v' || op === 'y') && operands.length >= 4)
     ) {
       if (pathStart < 0) pathStart = stmtStart;
-      const x = operands[operands.length - 2].numValue ?? 0;
-      const y = operands[operands.length - 1].numValue ?? 0;
+      const len = operands.length;
       if (curSubpath) {
         curSubpath.hasCurve = true;
         curSubpath.ops.push({ start: stmtStart, end: tok.end });
-        curSubpath.pts.push([x, y]);
+        if (op === 'c') {
+          curSubpath.pts.push([operands[len - 6].numValue ?? 0, operands[len - 5].numValue ?? 0]);
+        }
+        curSubpath.pts.push([operands[len - 4].numValue ?? 0, operands[len - 3].numValue ?? 0]);
+        curSubpath.pts.push([operands[len - 2].numValue ?? 0, operands[len - 1].numValue ?? 0]);
       }
     } else if (op === 'h') {
       if (curSubpath) {
@@ -2679,7 +2740,8 @@ function rewriteStreamTextInvisible(bytes: Uint8Array): Uint8Array {
  */
 export async function buildTextlessPdfBytes(
   originalBytes: Uint8Array,
-  imageRedactionsByPageIndex?: Map<number, PdfImageRedactionZone[]>
+  imageRedactionsByPageIndex?: Map<number, PdfImageRedactionZone[]>,
+  targetPageIndices?: Set<number>
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.load(originalBytes, { ignoreEncryption: true });
   const ctx = pdfDoc.context;
@@ -2737,7 +2799,11 @@ export async function buildTextlessPdfBytes(
     }
   };
 
-  for (const page of allPages) {
+  for (let pageIdx = 0; pageIdx < allPages.length; pageIdx++) {
+    if (targetPageIndices && targetPageIndices.size > 0 && !targetPageIndices.has(pageIdx)) {
+      continue;
+    }
+    const page = allPages[pageIdx];
     const pageDict = page.node;
     const pageRes = getInheritedResources(pageDict);
     rewriteFormXObjectsInResources(pageRes, 0);
